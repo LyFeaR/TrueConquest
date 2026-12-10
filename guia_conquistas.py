@@ -26,6 +26,7 @@ STEAM_API_URL = "https://api.steampowered.com"
 MAX_CONQUISTAS_PARA_IA = 60
 MAIN_MIN_WIDTH = 1000
 MAIN_MIN_HEIGHT = 740
+OVERLAY_TOGGLE_HOTKEY = "f8"
 CONFIG_MAGIC = b"TRUECONQUEST1\0"
 STEAM_THEME = {
     "window": "#171a21",
@@ -1621,6 +1622,8 @@ class GuiaConquistasApp:
         self.overlay_settings_visible = False
         self.overlay_drag_offset: tuple[int, int] | None = None
         self.overlay_resize_origin: tuple[int, int, int, int] | None = None
+        self.overlay_resize_job: str | None = None
+        self.overlay_resize_size: tuple[int, int] | None = None
         self.overlay_game_label: tk.Label | None = None
         self.overlay_progress: GradientProgressbar | None = None
         self.overlay_status_label: tk.Label | None = None
@@ -1637,6 +1640,7 @@ class GuiaConquistasApp:
         self.overlay_hidden = False
         self.guiding_app_id: int | None = None
         self.hotkey_handle: Any = None
+        self.overlay_toggle_hotkey_handle: Any = None
         self.library_loaded = False
         self.library_photo_refs: dict[int, ImageTk.PhotoImage] = {}
         self.current_game_data: dict[str, Any] | None = None
@@ -2673,6 +2677,9 @@ class GuiaConquistasApp:
         if self.hotkey_handle is not None:
             keyboard.remove_hotkey(self.hotkey_handle)
             self.hotkey_handle = None
+        if self.overlay_toggle_hotkey_handle is not None:
+            keyboard.remove_hotkey(self.overlay_toggle_hotkey_handle)
+            self.overlay_toggle_hotkey_handle = None
         if self.config is None:
             return
         try:
@@ -2680,8 +2687,13 @@ class GuiaConquistasApp:
                 self.config.atalho,
                 lambda: self.events.put(("hotkey", None)),
             )
+            self.overlay_toggle_hotkey_handle = keyboard.add_hotkey(
+                OVERLAY_TOGGLE_HOTKEY,
+                lambda: self.events.put(("toggle_overlay", None)),
+            )
             self.hotkey_var.set(
-                f"Atalho global: {self.config.atalho.upper()} (selecione um jogo antes)."
+                f"Atalho global: {self.config.atalho.upper()} (selecione um jogo antes) "
+                f"· {OVERLAY_TOGGLE_HOTKEY.upper()} alterna o overlay"
             )
         except (ValueError, OSError) as error:
             self.status_var.set(f"Não foi possível registrar o atalho: {error}")
@@ -2721,6 +2733,8 @@ class GuiaConquistasApp:
 
             if kind == "hotkey":
                 self.ao_pressionar_atalho()
+            elif kind == "toggle_overlay":
+                self._toggle_overlay_visibility()
             elif kind == "library":
                 self.games = payload["games"]
                 self.games_by_id = {game["appid"]: game for game in self.games}
@@ -3200,6 +3214,37 @@ class GuiaConquistasApp:
         )
         border_canvas.bind("<Configure>", self._resize_overlay_panel)
 
+        footer = tk.Frame(panel, bg=OVERLAY_THEME["header"], padx=9, pady=3)
+        footer.pack(side="bottom", fill="x")
+        tk.Label(
+            footer,
+            text=f"PRESSIONE {self.config.atalho.upper() if self.config else 'F9'} PARA ATUALIZAR",
+            fg=OVERLAY_THEME["muted"],
+            bg=OVERLAY_THEME["header"],
+            font=("Segoe UI", 7),
+        ).pack(side="left")
+        resize_grip = tk.Canvas(
+            footer,
+            width=18,
+            height=16,
+            bg=OVERLAY_THEME["header"],
+            highlightthickness=0,
+            cursor="size_nw_se",
+        )
+        resize_grip.pack(side="right")
+        for offset in (0, 4, 8):
+            resize_grip.create_line(
+                16 - offset,
+                8,
+                16,
+                8 + offset,
+                fill=OVERLAY_THEME["muted"],
+                width=1,
+            )
+        resize_grip.bind("<ButtonPress-1>", self._start_overlay_resize)
+        resize_grip.bind("<B1-Motion>", self._resize_overlay)
+        resize_grip.bind("<ButtonRelease-1>", self._finish_overlay_resize)
+
         header = tk.Frame(panel, bg=OVERLAY_THEME["header"], padx=10, pady=7)
         self.overlay_header = header
         header.pack(fill="x")
@@ -3380,36 +3425,6 @@ class GuiaConquistasApp:
             borderwidth=0,
         )
         self.overlay_text.pack(expand=True, fill="both", padx=8, pady=(0, 4))
-        footer = tk.Frame(panel, bg=OVERLAY_THEME["header"], padx=9, pady=3)
-        footer.pack(side="bottom", fill="x")
-        tk.Label(
-            footer,
-            text=f"PRESSIONE {self.config.atalho.upper() if self.config else 'F9'} PARA ATUALIZAR",
-            fg=OVERLAY_THEME["muted"],
-            bg=OVERLAY_THEME["header"],
-            font=("Segoe UI", 7),
-        ).pack(side="left")
-        resize_grip = tk.Canvas(
-            footer,
-            width=18,
-            height=16,
-            bg=OVERLAY_THEME["header"],
-            highlightthickness=0,
-            cursor="size_nw_se",
-        )
-        resize_grip.pack(side="right")
-        for offset in (0, 4, 8):
-            resize_grip.create_line(
-                16 - offset,
-                8,
-                16,
-                8 + offset,
-                fill=OVERLAY_THEME["muted"],
-                width=1,
-            )
-        resize_grip.bind("<ButtonPress-1>", self._start_overlay_resize)
-        resize_grip.bind("<B1-Motion>", self._resize_overlay)
-        resize_grip.bind("<ButtonRelease-1>", self._finish_overlay_resize)
         self.overlay_settings_visible = False
 
     def _show_overlay_panel(
@@ -3595,6 +3610,17 @@ class GuiaConquistasApp:
             self._stop_overlay_animation()
             self.overlay_window.withdraw()
 
+    def _toggle_overlay_visibility(self) -> None:
+        window = self.overlay_window
+        if window is None or not window.winfo_exists():
+            return
+        if window.state() == "withdrawn":
+            self.overlay_hidden = False
+            window.deiconify()
+            window.lift()
+            return
+        self._hide_overlay()
+
     def _toggle_overlay_settings(self) -> None:
         if self.overlay_settings_frame is None or self.overlay_header is None:
             return
@@ -3667,21 +3693,36 @@ class GuiaConquistasApp:
         )
 
     def _resize_overlay(self, event: tk.Event) -> None:
-        window = self.overlay_window
-        if (
-            window is None
-            or not window.winfo_exists()
-            or self.overlay_resize_origin is None
-        ):
+        if self.overlay_resize_origin is None:
             return
         start_x, start_y, start_width, start_height = self.overlay_resize_origin
-        width = max(360, start_width + event.x_root - start_x)
-        height = max(340, start_height + event.y_root - start_y)
+        self.overlay_resize_size = (
+            max(360, start_width + event.x_root - start_x),
+            max(340, start_height + event.y_root - start_y),
+        )
+        if self.overlay_resize_job is None:
+            self.overlay_resize_job = self.root.after(
+                16,
+                self._apply_overlay_resize,
+            )
+
+    def _apply_overlay_resize(self) -> None:
+        self.overlay_resize_job = None
+        size = self.overlay_resize_size
+        self.overlay_resize_size = None
+        window = self.overlay_window
+        if size is None or window is None or not window.winfo_exists():
+            return
+        width, height = size
         window.geometry(
             f"{width}x{height}{window.winfo_x():+d}{window.winfo_y():+d}"
         )
 
     def _finish_overlay_resize(self, event: tk.Event) -> None:
+        if self.overlay_resize_job is not None:
+            self.root.after_cancel(self.overlay_resize_job)
+            self.overlay_resize_job = None
+        self._apply_overlay_resize()
         self.overlay_resize_origin = None
 
     def _resize_overlay_panel(self, event: tk.Event) -> None:
@@ -3850,9 +3891,14 @@ class GuiaConquistasApp:
                 self.root.after_cancel(self.overlay_position_job)
             self._save_overlay_opacity()
             self._stop_overlay_animation()
-            if self.hotkey_handle is not None:
-                keyboard.remove_hotkey(self.hotkey_handle)
-                self.hotkey_handle = None
+            try:
+                if self.hotkey_handle is not None:
+                    keyboard.remove_hotkey(self.hotkey_handle)
+                    self.hotkey_handle = None
+            finally:
+                if self.overlay_toggle_hotkey_handle is not None:
+                    keyboard.remove_hotkey(self.overlay_toggle_hotkey_handle)
+                    self.overlay_toggle_hotkey_handle = None
         finally:
             self.root.destroy()
 

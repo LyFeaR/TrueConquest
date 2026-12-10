@@ -15,6 +15,7 @@ Aplicativo desktop para Windows que consulta conquistas da Steam, exibe o progre
 - Progresso e status das conquistas, com ícones e imagens dos jogos quando disponíveis.
 - Filtros de conquistas por pendentes/desbloqueadas, busca por nome e ordenação.
 - Atalho global configurável (F9 por padrão) para pedir recomendações ao Gemini.
+- Atalho global **F8** para mostrar ou ocultar o overlay.
 - Overlay semitransparente, móvel e redimensionável, com posição e tamanho salvos e controle de transparência pela engrenagem.
 - Borda RGB animada enquanto o Gemini analisa a tela.
 - Interface principal e overlay usam a mesma paleta e identidade visual, com janela sem bordas, cartões e controles arredondados e barras em gradiente que ficam mais intensas conforme a conclusão avança.
@@ -61,7 +62,7 @@ O executável será criado em `dist\TrueConquest.exe`. A pasta `dist` é ignorad
 4. Ao carregar um jogo, o overlay mostra conquistas pendentes. A Steam não fornece progresso parcial para a maioria das conquistas; antes da análise, a lista não representa uma ordem de proximidade.
 5. Pressione **F9** para a IA avaliar a captura e ordenar até três sugestões. Enquanto ela processa, uma faixa RGB percorre a borda do overlay.
 6. Mova o painel pelo cabeçalho e redimensione pelo puxador no canto inferior direito. A posição e as dimensões ficam salvas.
-7. Feche o overlay pelo **X**. Pressione o atalho novamente para atualizar as recomendações.
+7. Pressione **F8** para ocultar ou mostrar o overlay. Fechá-lo pelo **X** também o oculta; pressione **F8** para mostrá-lo novamente. Use **F9** (ou o atalho configurado) para atualizar as recomendações.
 
 Use a engrenagem do overlay para ajustar a transparência entre 40% e 100%; o valor é salvo junto às configurações.
 
@@ -97,6 +98,7 @@ Windows desktop application that fetches Steam achievements, displays game progr
 - Achievement progress and status, with game icons and images when available.
 - Achievement filters for pending/unlocked status, name search and sorting.
 - Configurable global hotkey (F9 by default) to request recommendations from Gemini.
+- Global **F8** hotkey to show or hide the overlay.
 - Semi-transparent, draggable and resizable overlay with saved position and size.
 - Adjustable overlay transparency from its settings gear.
 - Animated RGB border while Gemini analyzes the screen.
@@ -144,7 +146,7 @@ The executable will be created at `dist\TrueConquest.exe`. The `dist` folder is 
 4. Once a game loads, the overlay shows pending achievements. Steam does not provide partial progress for most achievements, so this initial list is not ranked by closeness.
 5. Press **F9** to have the AI analyze the screenshot and order up to three suggestions. A moving RGB accent appears around the overlay while it processes.
 6. Move the panel by dragging its top bar and resize it with the handle in the lower-right corner. Position and size are saved.
-7. Close the overlay using the **X** button. Press the hotkey again to refresh recommendations.
+7. Press **F8** to hide or show the overlay. Closing it with **X** also hides it; press **F8** to show it again. Use **F9** (or your configured hotkey) to refresh recommendations.
 
 Use the overlay gear to set transparency from 40% to 100%; the value is saved with the app settings.
 

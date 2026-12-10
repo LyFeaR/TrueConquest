@@ -188,6 +188,60 @@ class MainWindowResizeTests(unittest.TestCase):
         self.assertIsNone(window.main_resize_origin)
 
 
+class OverlayResizeTests(unittest.TestCase):
+    def test_fast_resize_events_are_coalesced_and_clamped(self):
+        class FakeRoot:
+            def __init__(self):
+                self.scheduled = []
+                self.cancelled = []
+
+            def after(self, delay, callback):
+                self.scheduled.append((delay, callback))
+                return "resize-job"
+
+            def after_cancel(self, job):
+                self.cancelled.append(job)
+
+        class FakeOverlay:
+            def __init__(self):
+                self.geometries = []
+
+            def winfo_exists(self):
+                return True
+
+            def winfo_x(self):
+                return 12
+
+            def winfo_y(self):
+                return 34
+
+            def geometry(self, geometry):
+                self.geometries.append(geometry)
+
+        window = app.GuiaConquistasApp.__new__(app.GuiaConquistasApp)
+        window.root = FakeRoot()
+        window.overlay_window = FakeOverlay()
+        window.overlay_resize_origin = (100, 100, 400, 460)
+        window.overlay_resize_job = None
+        window.overlay_resize_size = None
+
+        window._resize_overlay(type("Event", (), {"x_root": 110, "y_root": 110})())
+        window._resize_overlay(
+            type("Event", (), {"x_root": -1000, "y_root": -1000})()
+        )
+
+        self.assertEqual(len(window.root.scheduled), 1)
+        self.assertEqual(window.root.scheduled[0][0], 16)
+        window._finish_overlay_resize(type("Event", (), {})())
+
+        self.assertEqual(window.root.cancelled, ["resize-job"])
+        self.assertEqual(
+            window.overlay_window.geometries,
+            ["360x340+12+34"],
+        )
+        self.assertIsNone(window.overlay_resize_origin)
+
+
 class ImageDownloadTests(unittest.TestCase):
     def test_download_workers_are_daemon_threads(self):
         worker_daemon_flags = []
@@ -216,16 +270,22 @@ class AppCloseTests(unittest.TestCase):
         window.root = FakeRoot()
         window.overlay_position_job = None
         window.hotkey_handle = "hotkey"
+        window.overlay_toggle_hotkey_handle = "overlay-toggle"
 
         with (
             patch.object(window, "_save_overlay_opacity"),
             patch.object(window, "_stop_overlay_animation"),
-            patch.object(app.keyboard, "remove_hotkey", side_effect=RuntimeError),
+            patch.object(
+                app.keyboard,
+                "remove_hotkey",
+                side_effect=RuntimeError,
+            ) as remove_hotkey,
             self.assertRaises(RuntimeError),
         ):
             window.close()
 
         self.assertTrue(window.root.destroyed)
+        self.assertEqual(remove_hotkey.call_count, 2)
 
 
 class TaskbarWindowTests(unittest.TestCase):
@@ -518,6 +578,39 @@ class OverlayBehaviorTests(unittest.TestCase):
 
         self.assertEqual(screenshot, "screenshot")
         self.assertTrue(window.overlay_window.visible)
+
+    def test_toggle_hotkey_hides_and_restores_overlay(self):
+        class FakeOverlay:
+            def __init__(self):
+                self.visible = True
+
+            def winfo_exists(self):
+                return True
+
+            def state(self):
+                return "normal" if self.visible else "withdrawn"
+
+            def withdraw(self):
+                self.visible = False
+
+            def deiconify(self):
+                self.visible = True
+
+            def lift(self):
+                pass
+
+        window = app.GuiaConquistasApp.__new__(app.GuiaConquistasApp)
+        window.overlay_hidden = False
+        window.overlay_window = FakeOverlay()
+        window._stop_overlay_animation = lambda: None
+
+        window._toggle_overlay_visibility()
+        self.assertFalse(window.overlay_window.visible)
+        self.assertTrue(window.overlay_hidden)
+
+        window._toggle_overlay_visibility()
+        self.assertTrue(window.overlay_window.visible)
+        self.assertFalse(window.overlay_hidden)
 
     def test_opacity_control_updates_window_and_label(self):
         class FakeWindow:
