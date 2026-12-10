@@ -127,6 +127,8 @@ class RoundedPanel(tk.Frame):
         self._radius = radius
         self._rendered_size: tuple[int, int] | None = None
         self._background_photo: ImageTk.PhotoImage | None = None
+        self._render_job: str | None = None
+        self._pending_size: tuple[int, int] | None = None
         self._canvas = tk.Canvas(
             self,
             background=background,
@@ -164,9 +166,27 @@ class RoundedPanel(tk.Frame):
         self.rowconfigure(0, weight=1)
         self.columnconfigure(0, weight=1)
         self._canvas.bind("<Configure>", self._on_configure, add="+")
+        self.bind("<Destroy>", self._cancel_background_render, add="+")
 
     def _on_configure(self, event: tk.Event) -> None:
-        self._render_background(event.width, event.height)
+        self._pending_size = (event.width, event.height)
+        if self._render_job is None:
+            self._render_job = self.after(16, self._render_pending_background)
+
+    def _render_pending_background(self) -> None:
+        self._render_job = None
+        size = self._pending_size
+        self._pending_size = None
+        if size is not None:
+            self._render_background(*size)
+
+    def _cancel_background_render(self, event: tk.Event) -> None:
+        if event.widget is not self:
+            return
+        if self._render_job is not None:
+            self.after_cancel(self._render_job)
+            self._render_job = None
+        self._pending_size = None
 
     def _render_background(self, width: int, height: int) -> None:
         if width < 2 or height < 2 or (width, height) == self._rendered_size:
@@ -191,6 +211,10 @@ class RoundedPanel(tk.Frame):
             return
         self._fill = fill
         self._rendered_size = None
+        if self._render_job is not None:
+            self.after_cancel(self._render_job)
+            self._render_job = None
+        self._pending_size = None
         self._render_background(self._canvas.winfo_width(), self._canvas.winfo_height())
 
 
@@ -2222,7 +2246,9 @@ class GuiaConquistasApp:
             (self.root.winfo_height() - window.winfo_reqheight()) // 2,
         )
         window.geometry(f"+{x}+{y}")
-        window.grab_set()
+        window.deiconify()
+        window.lift()
+        window.after_idle(window.grab_set)
 
     def _save_settings(self) -> None:
         if self.settings_window is None or not self.settings_window.winfo_exists():

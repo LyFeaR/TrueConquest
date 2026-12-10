@@ -81,6 +81,41 @@ class ProgressStylingTests(unittest.TestCase):
         self.assertEqual(complete[1], strong)
 
 
+class RoundedPanelResizeTests(unittest.TestCase):
+    def test_resize_events_render_only_the_latest_size(self):
+        class FakePanel:
+            def __init__(self):
+                self._render_job = None
+                self._pending_size = None
+                self.scheduled = []
+                self.rendered = []
+
+            def after(self, delay, callback):
+                self.scheduled.append((delay, callback))
+                return "render-job"
+
+            def _render_background(self, width, height):
+                self.rendered.append((width, height))
+
+            def _render_pending_background(self):
+                app.RoundedPanel._render_pending_background(self)
+
+        panel = FakePanel()
+        first_event = type("Event", (), {"width": 800, "height": 600})()
+        latest_event = type("Event", (), {"width": 960, "height": 720})()
+
+        app.RoundedPanel._on_configure(panel, first_event)
+        app.RoundedPanel._on_configure(panel, latest_event)
+
+        self.assertEqual(len(panel.scheduled), 1)
+        delay, render = panel.scheduled[0]
+        self.assertEqual(delay, 16)
+        render()
+
+        self.assertEqual(panel.rendered, [(960, 720)])
+        self.assertIsNone(panel._render_job)
+
+
 class SteamDataTests(unittest.TestCase):
     def setUp(self):
         self.config = app.Config.create(
