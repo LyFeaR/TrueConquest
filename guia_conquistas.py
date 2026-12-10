@@ -22,6 +22,7 @@ from google import genai
 from PIL import Image, ImageDraw, ImageOps, ImageTk, UnidentifiedImageError
 
 
+APP_ICON_PATH = Path(__file__).resolve().parent / "assets" / "trueconquest.ico"
 STEAM_API_URL = "https://api.steampowered.com"
 MAX_CONQUISTAS_PARA_IA = 60
 CONFIG_MAGIC = b"TRUECONQUEST1\0"
@@ -50,6 +51,10 @@ OVERLAY_THEME = {
     "muted": "#aab6ba",
     "accent": "#8bd1dd",
 }
+
+
+def _set_window_icon(window: tk.Misc) -> None:
+    window.iconbitmap(str(APP_ICON_PATH))
 
 
 def _mix_color(first: str, second: str, amount: float) -> str:
@@ -1438,6 +1443,7 @@ detalhes do jogo.
 class GuiaConquistasApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
+        _set_window_icon(self.root)
         self.root.title("TrueConquest — Guia de Conquistas")
         self.root.geometry("1120x740")
         self.root.minsize(900, 600)
@@ -2064,6 +2070,7 @@ class GuiaConquistasApp:
 
         window = tk.Toplevel(self.root)
         self.settings_window = window
+        _set_window_icon(window)
         window.title("Configurações — TrueConquest")
         window.resizable(False, False)
         window.overrideredirect(True)
@@ -2759,6 +2766,7 @@ class GuiaConquistasApp:
 
         window = tk.Toplevel(self.root)
         self.overlay_window = window
+        _set_window_icon(window)
         x = self.config.overlay_x if self.config else 40
         y = self.config.overlay_y if self.config else 40
         width = self.config.overlay_width if self.config else 400

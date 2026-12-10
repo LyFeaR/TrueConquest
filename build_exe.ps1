@@ -1,6 +1,7 @@
 $ErrorActionPreference = "Stop"
 $projectRoot = $PSScriptRoot
 $venvPython = Join-Path $projectRoot ".venv\Scripts\python.exe"
+$iconPath = Join-Path $projectRoot "assets\trueconquest.ico"
 
 Set-Location $projectRoot
 
@@ -26,6 +27,8 @@ if ($LASTEXITCODE -ne 0) {
     --clean `
     --onefile `
     --windowed `
+    --icon $iconPath `
+    --add-data "$iconPath;assets" `
     --name TrueConquest `
     --collect-all google.genai `
     --collect-all google.auth `
