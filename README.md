@@ -8,16 +8,6 @@
 
 Aplicativo desktop para Windows que consulta conquistas da Steam, exibe o progresso dos jogos e usa o Gemini para sugerir próximos passos com base em uma captura da tela.
 
-### Nota de lançamento — 10 de dezembro de 2026
-
-Esta atualização adiciona filtros e melhorias de estabilidade e usabilidade:
-
-- Filtre jogos por instalação e jogos da Família; pesquise e ordene por nome, tempo jogado e conclusão.
-- Filtre conquistas pendentes ou concluídas, pesquise por nome e escolha a ordenação.
-- Ajustes visuais nos controles de filtro para combinar com o tema do aplicativo.
-- Redimensionamento mais fluido e estável, com o botão de análise e o puxador de redimensionamento visíveis no tamanho mínimo da janela.
-- Correções para manter o aplicativo acessível pela barra de tarefas e encerrar corretamente ao fechar a janela.
-
 ### Recursos
 
 - Biblioteca de jogos da Steam, incluindo jogos instalados detectados nas bibliotecas locais do Steam.
@@ -99,16 +89,6 @@ Consulte o arquivo `LICENSE` deste repositório.
 ## 🇺🇸 English
 
 Windows desktop application that fetches Steam achievements, displays game progress, and uses Gemini to suggest next steps based on a screenshot.
-
-### Release notes — December 10, 2026
-
-This update adds filters and improves stability and usability:
-
-- Filter games by installation status and Family games; search and sort by name, playtime, and completion.
-- Filter pending or completed achievements, search by name, and choose the sort order.
-- Refined filter controls to match the application's visual theme.
-- Smoother, more stable resizing, with the analysis button and resize handle visible at the minimum window size.
-- Fixes to keep the app accessible from the Windows taskbar and ensure it exits when its window is closed.
 
 ### Features
 
