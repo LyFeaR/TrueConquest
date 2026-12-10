@@ -1,0 +1,7 @@
+google-genai>=1.0
+keyboard>=0.13
+mss>=10
+Pillow>=11
+requests>=2.31
+tzdata
+pyinstaller>=6.19
