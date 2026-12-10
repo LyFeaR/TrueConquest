@@ -8,10 +8,22 @@
 
 Aplicativo desktop para Windows que consulta conquistas da Steam, exibe o progresso dos jogos e usa o Gemini para sugerir próximos passos com base em uma captura da tela.
 
+### Nota de lançamento — 10 de dezembro de 2026
+
+Esta atualização adiciona filtros e melhorias de estabilidade e usabilidade:
+
+- Filtre jogos por instalação e jogos da Família; pesquise e ordene por nome, tempo jogado e conclusão.
+- Filtre conquistas pendentes ou concluídas, pesquise por nome e escolha a ordenação.
+- Ajustes visuais nos controles de filtro para combinar com o tema do aplicativo.
+- Redimensionamento mais fluido e estável, com o botão de análise e o puxador de redimensionamento visíveis no tamanho mínimo da janela.
+- Correções para manter o aplicativo acessível pela barra de tarefas e encerrar corretamente ao fechar a janela.
+
 ### Recursos
 
 - Biblioteca de jogos da Steam, incluindo jogos instalados detectados nas bibliotecas locais do Steam.
+- Filtros da biblioteca por instalação e jogos da Família, com ordenação por nome, tempo jogado e conclusão (a porcentagem fica disponível após consultar o jogo).
 - Progresso e status das conquistas, com ícones e imagens dos jogos quando disponíveis.
+- Filtros de conquistas por pendentes/desbloqueadas, busca por nome e ordenação.
 - Atalho global configurável (F9 por padrão) para pedir recomendações ao Gemini.
 - Overlay semitransparente, móvel e redimensionável, com posição e tamanho salvos e controle de transparência pela engrenagem.
 - Borda RGB animada enquanto o Gemini analisa a tela.
@@ -55,7 +67,7 @@ O executável será criado em `dist\TrueConquest.exe`. A pasta `dist` é ignorad
 
 1. Configure as chaves e selecione um jogo.
 2. Pressione **F9** (ou o atalho configurado) para capturar a tela e pedir sugestões ao Gemini.
-3. Arraste a barra superior para mover a janela principal; use o puxador no canto inferior direito para redimensioná-la (mínimo de 1000 x 700).
+3. Arraste a barra superior para mover a janela principal; use o puxador no canto inferior direito para redimensioná-la (mínimo de 1000 x 740).
 4. Ao carregar um jogo, o overlay mostra conquistas pendentes. A Steam não fornece progresso parcial para a maioria das conquistas; antes da análise, a lista não representa uma ordem de proximidade.
 5. Pressione **F9** para a IA avaliar a captura e ordenar até três sugestões. Enquanto ela processa, uma faixa RGB percorre a borda do overlay.
 6. Mova o painel pelo cabeçalho e redimensione pelo puxador no canto inferior direito. A posição e as dimensões ficam salvas.
@@ -88,10 +100,22 @@ Consulte o arquivo `LICENSE` deste repositório.
 
 Windows desktop application that fetches Steam achievements, displays game progress, and uses Gemini to suggest next steps based on a screenshot.
 
+### Release notes — December 10, 2026
+
+This update adds filters and improves stability and usability:
+
+- Filter games by installation status and Family games; search and sort by name, playtime, and completion.
+- Filter pending or completed achievements, search by name, and choose the sort order.
+- Refined filter controls to match the application's visual theme.
+- Smoother, more stable resizing, with the analysis button and resize handle visible at the minimum window size.
+- Fixes to keep the app accessible from the Windows taskbar and ensure it exits when its window is closed.
+
 ### Features
 
 - Steam game library, including installed games detected in local Steam libraries.
+- Library filters for installed, uninstalled and Family games, plus sorting by name, playtime and completion (completion is available after loading a game's stats).
 - Achievement progress and status, with game icons and images when available.
+- Achievement filters for pending/unlocked status, name search and sorting.
 - Configurable global hotkey (F9 by default) to request recommendations from Gemini.
 - Semi-transparent, draggable and resizable overlay with saved position and size.
 - Adjustable overlay transparency from its settings gear.
@@ -136,7 +160,7 @@ The executable will be created at `dist\TrueConquest.exe`. The `dist` folder is 
 
 1. Configure your keys and select a game.
 2. Press **F9** (or your configured hotkey) to capture the screen and request suggestions from Gemini.
-3. Drag the main window's top bar to move it; use the handle in the lower-right corner to resize it (minimum size: 1000 x 700).
+3. Drag the main window's top bar to move it; use the handle in the lower-right corner to resize it (minimum size: 1000 x 740).
 4. Once a game loads, the overlay shows pending achievements. Steam does not provide partial progress for most achievements, so this initial list is not ranked by closeness.
 5. Press **F9** to have the AI analyze the screenshot and order up to three suggestions. A moving RGB accent appears around the overlay while it processes.
 6. Move the panel by dragging its top bar and resize it with the handle in the lower-right corner. Position and size are saved.

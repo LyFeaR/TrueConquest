@@ -184,7 +184,7 @@ class MainWindowResizeTests(unittest.TestCase):
         window._finish_main_resize(type("Event", (), {})())
 
         self.assertEqual(window.root.cancelled, ["resize-job"])
-        self.assertEqual(window.root.geometries, ["1000x700+12+34"])
+        self.assertEqual(window.root.geometries, ["1000x740+12+34"])
         self.assertIsNone(window.main_resize_origin)
 
 
@@ -326,6 +326,102 @@ class SteamDataTests(unittest.TestCase):
         self.assertFalse(data["achievements"][1]["unlocked"])
 
 
+class ListFilterTests(unittest.TestCase):
+    def setUp(self):
+        self.games = [
+            {
+                "appid": 1,
+                "name": "Alpha",
+                "installed": False,
+                "source": "Biblioteca Steam",
+                "playtime_forever": 120,
+            },
+            {
+                "appid": 2,
+                "name": "Beta",
+                "installed": True,
+                "source": "Instalado",
+                "playtime_forever": 60,
+            },
+            {
+                "appid": 3,
+                "name": "Gamma",
+                "installed": True,
+                "source": "Compartilhado (instalado)",
+                "playtime_forever": 240,
+            },
+        ]
+        self.game_data_cache = {
+            1: {"completion": 95.0},
+            2: {"completion": 25.0},
+            3: {"completion": 60.0},
+        }
+
+    def test_game_scope_filters_install_state_and_family_library(self):
+        installed = app._filter_sort_games(
+            self.games, "", "Instalados", "Nome A–Z", self.game_data_cache
+        )
+        not_installed = app._filter_sort_games(
+            self.games, "", "Não instalados", "Nome A–Z", self.game_data_cache
+        )
+        family = app._filter_sort_games(
+            self.games, "", "Família", "Nome A–Z", self.game_data_cache
+        )
+
+        self.assertEqual([game["appid"] for game in installed], [2, 3])
+        self.assertEqual([game["appid"] for game in not_installed], [1])
+        self.assertEqual([game["appid"] for game in family], [3])
+
+    def test_game_sorting_handles_completion_playtime_and_unloaded_games(self):
+        games_with_unloaded = self.games + [
+            {
+                "appid": 4,
+                "name": "Delta",
+                "installed": False,
+                "source": "Biblioteca Steam",
+                "playtime_forever": 0,
+            }
+        ]
+        highest = app._filter_sort_games(
+            games_with_unloaded,
+            "",
+            "Todos",
+            "Maior conclusão",
+            self.game_data_cache,
+        )
+        lowest = app._filter_sort_games(
+            self.games, "", "Todos", "Menor conclusão", self.game_data_cache
+        )
+        most_played = app._filter_sort_games(
+            self.games, "", "Todos", "Mais jogados", self.game_data_cache
+        )
+
+        self.assertEqual([game["appid"] for game in highest], [1, 3, 2, 4])
+        self.assertEqual([game["appid"] for game in lowest], [2, 3, 1])
+        self.assertEqual([game["appid"] for game in most_played], [3, 1, 2])
+
+    def test_achievement_filter_and_sort_preserve_original_indexes(self):
+        achievements = [
+            {"name": "Zulu", "unlocked": True},
+            {"name": "Apple", "unlocked": False},
+            {"name": "Bravo", "unlocked": True},
+        ]
+
+        completed = app._filter_sort_achievements(
+            achievements, "", "Concluídas", "Nome A–Z"
+        )
+        searched = app._filter_sort_achievements(
+            achievements, "rav", "Todas", "Ordem original"
+        )
+        unlocked_first = app._filter_sort_achievements(
+            achievements, "", "Todas", "Desbloqueadas primeiro"
+        )
+
+        self.assertEqual([index for index, _ in completed], [2, 0])
+        self.assertEqual([index for index, _ in searched], [2])
+        self.assertEqual([index for index, _ in unlocked_first], [2, 0, 1])
+
+
 class GeminiGuideTests(unittest.TestCase):
     def test_client_remains_open_while_generating_guide(self):
         client_states = []
@@ -450,8 +546,14 @@ class OverlayBehaviorTests(unittest.TestCase):
 class AchievementRenderingTests(unittest.TestCase):
     def test_renders_achievements_before_icons_are_loaded(self):
         class FakeVariable:
+            def __init__(self, value=""):
+                self.value = value
+
             def set(self, value):
                 self.value = value
+
+            def get(self):
+                return self.value
 
         class FakeWidget:
             def set(self, value):
@@ -472,6 +574,9 @@ class AchievementRenderingTests(unittest.TestCase):
         window = app.GuiaConquistasApp.__new__(app.GuiaConquistasApp)
         window.game_title_var = FakeVariable()
         window.game_summary_var = FakeVariable()
+        window.achievement_search_var = FakeVariable()
+        window.achievement_status_var = FakeVariable("Todas")
+        window.achievement_sort_var = FakeVariable("Ordem original")
         window.games_by_id = {
             42: {"playtime_forever": 0, "source": "Biblioteca Steam"}
         }

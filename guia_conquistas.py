@@ -25,7 +25,7 @@ APP_ICON_PATH = Path(__file__).resolve().parent / "assets" / "trueconquest.ico"
 STEAM_API_URL = "https://api.steampowered.com"
 MAX_CONQUISTAS_PARA_IA = 60
 MAIN_MIN_WIDTH = 1000
-MAIN_MIN_HEIGHT = 700
+MAIN_MIN_HEIGHT = 740
 CONFIG_MAGIC = b"TRUECONQUEST1\0"
 STEAM_THEME = {
     "window": "#171a21",
@@ -445,6 +445,7 @@ class RoundedList(tk.Frame):
         success_color: str,
         warning_color: str,
         kind: str,
+        canvas_height: int | None = None,
     ) -> None:
         super().__init__(
             master,
@@ -467,12 +468,14 @@ class RoundedList(tk.Frame):
         self._bindings: dict[str, list[Callable[[tk.Event], None]]] = {}
         self._tags: dict[str, dict[str, Any]] = {}
         self._yscrollcommand: Callable[[float, float], None] | None = None
+        canvas_options = {"height": canvas_height} if canvas_height is not None else {}
         self._canvas = tk.Canvas(
             self,
             background=background,
             borderwidth=0,
             highlightthickness=0,
             takefocus=0,
+            **canvas_options,
         )
         self._canvas.pack(side="left", fill="both", expand=True)
         self._rows_frame = tk.Frame(
@@ -490,6 +493,9 @@ class RoundedList(tk.Frame):
         self._canvas.configure(
             yscrollcommand=lambda first, last: self._on_canvas_scroll(first, last)
         )
+        scrollbar_options = (
+            {"height": canvas_height} if canvas_height is not None else {}
+        )
         self._scrollbar = tk.Canvas(
             self,
             width=12,
@@ -498,6 +504,7 @@ class RoundedList(tk.Frame):
             highlightthickness=0,
             takefocus=0,
             cursor="hand2",
+            **scrollbar_options,
         )
         self._scrollbar.pack(side="right", fill="y", padx=(5, 0))
         self._scrollbar_thumb_id: int | None = None
@@ -1427,6 +1434,89 @@ def _rank_ai_recommendations(
     return [achievement for _, _, achievement in ranked[:limit]]
 
 
+def _filter_sort_games(
+    games: list[dict[str, Any]],
+    query: str,
+    scope: str,
+    sort_order: str,
+    game_data_cache: dict[int, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    query = query.casefold().strip()
+    filtered = [
+        game
+        for game in games
+        if (not query or query in game["name"].casefold())
+        and (
+            scope == "Todos"
+            or (scope == "Instalados" and game["installed"])
+            or (scope == "Não instalados" and not game["installed"])
+            or (
+                scope == "Família"
+                and game["source"] == "Compartilhado (instalado)"
+            )
+        )
+    ]
+
+    if sort_order == "Nome Z–A":
+        filtered.sort(key=lambda game: game["name"].casefold(), reverse=True)
+    elif sort_order == "Maior conclusão":
+        filtered.sort(
+            key=lambda game: (
+                game["appid"] not in game_data_cache,
+                -game_data_cache.get(game["appid"], {}).get("completion", 0),
+                game["name"].casefold(),
+            )
+        )
+    elif sort_order == "Menor conclusão":
+        filtered.sort(
+            key=lambda game: (
+                game["appid"] not in game_data_cache,
+                game_data_cache.get(game["appid"], {}).get("completion", 0),
+                game["name"].casefold(),
+            )
+        )
+    elif sort_order == "Mais jogados":
+        filtered.sort(
+            key=lambda game: (-game["playtime_forever"], game["name"].casefold())
+        )
+    elif sort_order == "Menos jogados":
+        filtered.sort(
+            key=lambda game: (game["playtime_forever"], game["name"].casefold())
+        )
+    else:
+        filtered.sort(key=lambda game: game["name"].casefold())
+    return filtered
+
+
+def _filter_sort_achievements(
+    achievements: list[dict[str, Any]],
+    query: str,
+    status: str,
+    sort_order: str,
+) -> list[tuple[int, dict[str, Any]]]:
+    query = query.casefold().strip()
+    filtered = [
+        (index, achievement)
+        for index, achievement in enumerate(achievements)
+        if (not query or query in achievement["name"].casefold())
+        and (
+            status == "Todas"
+            or (status == "Pendentes" and not achievement["unlocked"])
+            or (status == "Concluídas" and achievement["unlocked"])
+        )
+    ]
+
+    if sort_order == "Nome A–Z":
+        filtered.sort(key=lambda item: item[1]["name"].casefold())
+    elif sort_order == "Nome Z–A":
+        filtered.sort(key=lambda item: item[1]["name"].casefold(), reverse=True)
+    elif sort_order == "Desbloqueadas primeiro":
+        filtered.sort(key=lambda item: (not item[1]["unlocked"], item[1]["name"].casefold()))
+    elif sort_order == "Pendentes primeiro":
+        filtered.sort(key=lambda item: (item[1]["unlocked"], item[1]["name"].casefold()))
+    return filtered
+
+
 def _download_image(url: str) -> bytes | None:
     try:
         response = requests.get(url, timeout=(4, 8))
@@ -1509,7 +1599,7 @@ class GuiaConquistasApp:
         self.root = root
         _set_window_icon(self.root)
         self.root.title("TrueConquest — Guia de Conquistas")
-        self.root.geometry("1120x740")
+        self.root.geometry("1120x760")
         self.root.minsize(MAIN_MIN_WIDTH, MAIN_MIN_HEIGHT)
         self.config: Config | None = None
         self.games: list[dict[str, Any]] = []
@@ -1549,6 +1639,7 @@ class GuiaConquistasApp:
         self.hotkey_handle: Any = None
         self.library_loaded = False
         self.library_photo_refs: dict[int, ImageTk.PhotoImage] = {}
+        self.current_game_data: dict[str, Any] | None = None
         self.game_art_photo: ImageTk.PhotoImage | None = None
         self.artwork_cache: dict[
             int,
@@ -1656,30 +1747,61 @@ class GuiaConquistasApp:
             _rounded_style_image(
                 self.root,
                 accent,
-                (180, 44),
+                (180, 36),
                 12,
                 background=panel,
             ),
             _rounded_style_image(
                 self.root,
                 "#8dd4ff",
-                (180, 44),
+                (180, 36),
                 12,
                 background=panel,
             ),
             _rounded_style_image(
                 self.root,
                 "#3b99cf",
-                (180, 44),
+                (180, 36),
                 12,
                 background=panel,
             ),
             _rounded_style_image(
                 self.root,
                 accent,
-                (180, 44),
+                (180, 36),
                 12,
                 outline="#d9f1ff",
+                background=panel,
+            ),
+        )
+        filter_images = (
+            _rounded_style_image(
+                self.root,
+                card,
+                (160, 44),
+                12,
+                background=panel,
+            ),
+            _rounded_style_image(
+                self.root,
+                OVERLAY_THEME["border"],
+                (160, 44),
+                12,
+                background=panel,
+            ),
+            _rounded_style_image(
+                self.root,
+                "#35484d",
+                (160, 44),
+                12,
+                background=panel,
+            ),
+            _rounded_style_image(
+                self.root,
+                card,
+                (160, 44),
+                12,
+                outline=accent,
                 background=panel,
             ),
         )
@@ -1687,6 +1809,7 @@ class GuiaConquistasApp:
             *button_images,
             *header_button_images,
             *accent_button_images,
+            *filter_images,
         )
         style.element_create(
             "RoundedButton.border",
@@ -1718,6 +1841,16 @@ class GuiaConquistasApp:
             border=10,
             sticky="nsew",
         )
+        style.element_create(
+            "RoundedFilter.border",
+            "image",
+            filter_images[0],
+            ("pressed", filter_images[2]),
+            ("active", filter_images[1]),
+            ("focus", filter_images[3]),
+            border=12,
+            sticky="nsew",
+        )
         button_children = style.layout("TButton")[0][1]["children"]
         button_content = button_children[0][1]["children"]
         style.layout(
@@ -1739,6 +1872,21 @@ class GuiaConquistasApp:
                 (
                     "RoundedHeaderButton.border",
                     {"sticky": "nsew", "children": button_content},
+                )
+            ],
+        )
+        combobox_children = []
+        for element, options in style.layout("TCombobox"):
+            if element in ("Combobox.field", "Combobox.border"):
+                combobox_children.extend(options.get("children", []))
+            else:
+                combobox_children.append((element, options))
+        style.layout(
+            "Filter.TCombobox",
+            [
+                (
+                    "RoundedFilter.border",
+                    {"sticky": "nsew", "children": combobox_children},
                 )
             ],
         )
@@ -1783,7 +1931,27 @@ class GuiaConquistasApp:
             background=accent,
             foreground=background,
             font=("Segoe UI", 9, "bold"),
+            padding=(12, 4),
         )
+        style.configure(
+            "Filter.TCombobox",
+            fieldbackground=card,
+            background=card,
+            foreground=foreground,
+            arrowcolor=foreground,
+            padding=(10, 6),
+        )
+        style.map(
+            "Filter.TCombobox",
+            fieldbackground=[("readonly", card)],
+            foreground=[("readonly", foreground)],
+        )
+        self.root.option_add("*Listbox.background", card)
+        self.root.option_add("*Listbox.foreground", foreground)
+        self.root.option_add("*Listbox.selectBackground", OVERLAY_THEME["border"])
+        self.root.option_add("*Listbox.selectForeground", foreground)
+        self.root.option_add("*Listbox.selectBorderWidth", 0)
+        self.root.option_add("*Listbox.activestyle", "none")
         style.map(
             "Accent.TButton",
             background=[("pressed", accent), ("active", "#a0dce5")],
@@ -1855,7 +2023,6 @@ class GuiaConquistasApp:
             widget.bind("<B1-Motion>", self._move_main, add="+")
 
         body = tk.Frame(self.root, bg=background)
-        body.pack(fill="both", expand=True, padx=8, pady=8)
         body.grid_columnconfigure(1, weight=1)
         body.grid_rowconfigure(0, weight=1)
         left_panel = RoundedPanel(
@@ -1909,6 +2076,43 @@ class GuiaConquistasApp:
             font=("Segoe UI", 9),
         )
         search.pack(fill="x")
+        library_filters = tk.Frame(left, bg=panel)
+        library_filters.pack(fill="x", pady=(0, 8))
+        self.library_scope_var = tk.StringVar(value="Todos")
+        scope_filter = ttk.Combobox(
+            library_filters,
+            textvariable=self.library_scope_var,
+            values=("Todos", "Instalados", "Não instalados", "Família"),
+            state="readonly",
+            style="Filter.TCombobox",
+            width=13,
+        )
+        scope_filter.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        scope_filter.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._render_library(),
+        )
+        self.library_sort_var = tk.StringVar(value="Nome A–Z")
+        library_sort = ttk.Combobox(
+            library_filters,
+            textvariable=self.library_sort_var,
+            values=(
+                "Nome A–Z",
+                "Nome Z–A",
+                "Maior conclusão",
+                "Menor conclusão",
+                "Mais jogados",
+                "Menos jogados",
+            ),
+            state="readonly",
+            style="Filter.TCombobox",
+            width=15,
+        )
+        library_sort.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        library_sort.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._render_library(),
+        )
         self.library_tree = RoundedList(
             left,
             background=panel,
@@ -1935,6 +2139,7 @@ class GuiaConquistasApp:
             content_background=header_color,
         )
         status_panel.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
+        body.pack(fill="both", expand=True, padx=8, pady=8)
         status_bar = tk.Frame(status_panel.content, bg=header_color, padx=2, pady=1)
         status_bar.pack(fill="x")
         self.status_label = tk.Label(
@@ -2024,11 +2229,81 @@ class GuiaConquistasApp:
         )
         self.progress.pack(fill="x", pady=(0, 4))
 
+        achievement_heading = tk.Frame(right, bg=panel)
+        achievement_heading.pack(fill="x", pady=(1, 6))
         ttk.Label(
-            right,
+            achievement_heading,
             text="CONQUISTAS",
             style="Section.TLabel",
-        ).pack(anchor="w", pady=(1, 6))
+        ).grid(row=0, column=0, sticky="w")
+        achievement_heading.grid_columnconfigure(1, weight=1)
+        self.achievement_search_var = tk.StringVar()
+        self.achievement_search_var.trace_add(
+            "write",
+            lambda *_: self._on_achievement_filters_changed(),
+        )
+        achievement_search_panel = RoundedPanel(
+            achievement_heading,
+            fill=card,
+            background=panel,
+            style="PanelContent.TFrame",
+            padding=6,
+            radius=10,
+        )
+        achievement_search_panel.grid(
+            row=0,
+            column=1,
+            sticky="ew",
+            padx=(8, 4),
+        )
+        achievement_search = tk.Entry(
+            achievement_search_panel.content,
+            textvariable=self.achievement_search_var,
+            bg=card,
+            fg=foreground,
+            insertbackground=foreground,
+            selectbackground=OVERLAY_THEME["border"],
+            selectforeground=foreground,
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=0,
+            font=("Segoe UI", 9),
+        )
+        achievement_search.pack(fill="x")
+        self.achievement_status_var = tk.StringVar(value="Todas")
+        achievement_status = ttk.Combobox(
+            achievement_heading,
+            textvariable=self.achievement_status_var,
+            values=("Todas", "Pendentes", "Concluídas"),
+            state="readonly",
+            style="Filter.TCombobox",
+            width=12,
+        )
+        achievement_status.grid(row=0, column=3, padx=(4, 0))
+        achievement_status.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._on_achievement_filters_changed(),
+        )
+        self.achievement_sort_var = tk.StringVar(value="Ordem original")
+        achievement_sort = ttk.Combobox(
+            achievement_heading,
+            textvariable=self.achievement_sort_var,
+            values=(
+                "Ordem original",
+                "Nome A–Z",
+                "Nome Z–A",
+                "Desbloqueadas primeiro",
+                "Pendentes primeiro",
+            ),
+            state="readonly",
+            style="Filter.TCombobox",
+            width=20,
+        )
+        achievement_sort.grid(row=0, column=2, padx=(4, 0))
+        achievement_sort.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._on_achievement_filters_changed(),
+        )
         self.achievement_tree = RoundedList(
             right,
             background=panel,
@@ -2040,6 +2315,7 @@ class GuiaConquistasApp:
             success_color=STEAM_THEME["success"],
             warning_color=STEAM_THEME["warning"],
             kind="achievement",
+            canvas_height=190,
         )
         self.achievement_tree.pack(fill="both", expand=True)
         self.achievement_tree.tag_configure(
@@ -2552,9 +2828,14 @@ class GuiaConquistasApp:
         selected = self.selected_app_id
         query = self.search_var.get().casefold().strip()
         self.library_tree.delete(*self.library_tree.get_children())
-        for game in self.games:
-            if query and query not in game["name"].casefold():
-                continue
+        filtered_games = _filter_sort_games(
+            self.games,
+            query,
+            self.library_scope_var.get(),
+            self.library_sort_var.get(),
+            self.game_data_cache,
+        )
+        for game in filtered_games:
             app_id = game["appid"]
             data = self.game_data_cache.get(app_id)
             completion = f"{data['completion']:.1f}%" if data else "—"
@@ -2680,6 +2961,7 @@ class GuiaConquistasApp:
         except ValueError:
             return
         self.selected_app_id = app_id
+        self.current_game_data = None
         cached = self.game_data_cache.get(app_id)
         if cached is not None:
             self._render_game(cached)
@@ -2742,8 +3024,19 @@ class GuiaConquistasApp:
         else:
             self.game_art_label.configure(text="", image=image, width=0, height=0)
         self._clear_achievements()
+        self.current_game_data = data
+        self._render_achievements(data)
+        self._show_overlay_panel(data)
+
+    def _render_achievements(self, data: dict[str, Any]) -> None:
         icon_images = self.artwork_cache.get(self.selected_app_id or -1, (None, []))[1]
-        for index, achievement in enumerate(data["achievements"]):
+        filtered_achievements = _filter_sort_achievements(
+            data["achievements"],
+            self.achievement_search_var.get(),
+            self.achievement_status_var.get(),
+            self.achievement_sort_var.get(),
+        )
+        for index, achievement in filtered_achievements:
             unlocked = achievement["unlocked"]
             icon_image = icon_images[index] if index < len(icon_images) else None
             item_options = {
@@ -2759,7 +3052,13 @@ class GuiaConquistasApp:
                 iid=str(index),
                 **item_options,
             )
-        self._show_overlay_panel(data)
+
+    def _on_achievement_filters_changed(self) -> None:
+        data = self.current_game_data
+        if data is None:
+            return
+        self._clear_achievements()
+        self._render_achievements(data)
 
     def _on_achievement_selected(self, event: tk.Event) -> None:
         selection = event.widget.selection()
