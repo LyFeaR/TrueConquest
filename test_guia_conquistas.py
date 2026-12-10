@@ -115,6 +115,150 @@ class RoundedPanelResizeTests(unittest.TestCase):
         self.assertEqual(panel.rendered, [(960, 720)])
         self.assertIsNone(panel._render_job)
 
+    def test_background_is_rasterized_at_display_size(self):
+        class FakeCanvas:
+            def __init__(self):
+                self.image_id = None
+                self.image = None
+
+            def itemconfigure(self, item, **kwargs):
+                self.image_id = item
+                self.image = kwargs["image"]
+
+        panel = app.RoundedPanel.__new__(app.RoundedPanel)
+        panel._fill = "#1b2838"
+        panel._radius = 18
+        panel._rendered_size = None
+        panel._background_photo = None
+        panel._canvas = FakeCanvas()
+        panel._background_id = "background"
+        rendered = []
+
+        def fake_photo(image, master):
+            rendered.append((image.size, master))
+            return image
+
+        with patch.object(app.ImageTk, "PhotoImage", side_effect=fake_photo):
+            panel._render_background(800, 500)
+
+        self.assertEqual(rendered, [((800, 500), panel._canvas)])
+        self.assertEqual(panel._canvas.image_id, "background")
+        self.assertEqual(panel._rendered_size, (800, 500))
+
+
+class MainWindowResizeTests(unittest.TestCase):
+    def test_fast_resize_events_are_coalesced_and_clamped(self):
+        class FakeRoot:
+            def __init__(self):
+                self.scheduled = []
+                self.cancelled = []
+                self.geometries = []
+
+            def after(self, delay, callback):
+                self.scheduled.append((delay, callback))
+                return "resize-job"
+
+            def after_cancel(self, job):
+                self.cancelled.append(job)
+
+            def geometry(self, geometry):
+                self.geometries.append(geometry)
+
+            def winfo_x(self):
+                return 12
+
+            def winfo_y(self):
+                return 34
+
+        window = app.GuiaConquistasApp.__new__(app.GuiaConquistasApp)
+        window.root = FakeRoot()
+        window.main_resize_origin = (100, 100, 1120, 740)
+        window.main_resize_job = None
+        window.main_resize_size = None
+
+        window._resize_main(type("Event", (), {"x_root": 110, "y_root": 110})())
+        window._resize_main(type("Event", (), {"x_root": -1000, "y_root": -1000})())
+
+        self.assertEqual(len(window.root.scheduled), 1)
+        self.assertEqual(window.root.scheduled[0][0], 16)
+        window._finish_main_resize(type("Event", (), {})())
+
+        self.assertEqual(window.root.cancelled, ["resize-job"])
+        self.assertEqual(window.root.geometries, ["1000x700+12+34"])
+        self.assertIsNone(window.main_resize_origin)
+
+
+class ImageDownloadTests(unittest.TestCase):
+    def test_download_workers_are_daemon_threads(self):
+        worker_daemon_flags = []
+
+        def fake_download(url):
+            worker_daemon_flags.append(app.threading.current_thread().daemon)
+            return url.encode()
+
+        with patch.object(app, "_download_image", side_effect=fake_download):
+            downloaded = list(app._download_images(["first", "second"]))
+
+        self.assertEqual(sorted(downloaded), [(0, b"first"), (1, b"second")])
+        self.assertEqual(worker_daemon_flags, [True, True])
+
+
+class AppCloseTests(unittest.TestCase):
+    def test_root_is_destroyed_even_if_hotkey_cleanup_fails(self):
+        class FakeRoot:
+            def __init__(self):
+                self.destroyed = False
+
+            def destroy(self):
+                self.destroyed = True
+
+        window = app.GuiaConquistasApp.__new__(app.GuiaConquistasApp)
+        window.root = FakeRoot()
+        window.overlay_position_job = None
+        window.hotkey_handle = "hotkey"
+
+        with (
+            patch.object(window, "_save_overlay_opacity"),
+            patch.object(window, "_stop_overlay_animation"),
+            patch.object(app.keyboard, "remove_hotkey", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            window.close()
+
+        self.assertTrue(window.root.destroyed)
+
+
+class TaskbarWindowTests(unittest.TestCase):
+    def test_borderless_window_gets_taskbar_app_style(self):
+        class FakeWindow:
+            def wm_frame(self):
+                return "0x1234"
+
+        class FakeFunction:
+            def __init__(self, result):
+                self.result = result
+                self.calls = []
+
+            def __call__(self, *args):
+                self.calls.append(args)
+                return self.result
+
+        class FakeUser32:
+            def __init__(self):
+                self.GetWindowLongW = FakeFunction(0x80)
+                self.SetWindowLongW = FakeFunction(0x80)
+                self.SetWindowPos = FakeFunction(1)
+
+        user32 = FakeUser32()
+        fake_windll = type("FakeWindll", (), {"user32": user32})()
+        with patch.object(app.ctypes, "windll", fake_windll):
+            app._set_taskbar_app_window(FakeWindow())
+
+        updated_style = user32.SetWindowLongW.calls[0][2]
+        self.assertTrue(updated_style & 0x00040000)
+        self.assertFalse(updated_style & 0x00000080)
+        self.assertEqual(user32.SetWindowPos.calls[0][-1], 0x0027)
+
 
 class SteamDataTests(unittest.TestCase):
     def setUp(self):

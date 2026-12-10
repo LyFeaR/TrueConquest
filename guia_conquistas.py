@@ -6,13 +6,12 @@ import queue
 import re
 import threading
 import tkinter as tk
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from ctypes import wintypes
 from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
 from tkinter import messagebox, scrolledtext, ttk
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 import winreg
 
 import keyboard
@@ -25,6 +24,8 @@ from PIL import Image, ImageDraw, ImageOps, ImageTk, UnidentifiedImageError
 APP_ICON_PATH = Path(__file__).resolve().parent / "assets" / "trueconquest.ico"
 STEAM_API_URL = "https://api.steampowered.com"
 MAX_CONQUISTAS_PARA_IA = 60
+MAIN_MIN_WIDTH = 1000
+MAIN_MIN_HEIGHT = 700
 CONFIG_MAGIC = b"TRUECONQUEST1\0"
 STEAM_THEME = {
     "window": "#171a21",
@@ -55,6 +56,73 @@ OVERLAY_THEME = {
 
 def _set_window_icon(window: tk.Misc) -> None:
     window.iconbitmap(str(APP_ICON_PATH))
+
+
+def _set_taskbar_app_window(window: tk.Tk) -> None:
+    hwnd = int(window.wm_frame(), 0)
+    user32 = ctypes.windll.user32
+    get_window_long = user32.GetWindowLongW
+    get_window_long.argtypes = (wintypes.HWND, ctypes.c_int)
+    get_window_long.restype = ctypes.c_long
+    set_window_long = user32.SetWindowLongW
+    set_window_long.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_long)
+    set_window_long.restype = ctypes.c_long
+    set_window_pos = user32.SetWindowPos
+    set_window_pos.argtypes = (
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+    )
+    set_window_pos.restype = wintypes.BOOL
+
+    exstyle_index = -20
+    app_window_style = 0x00040000
+    tool_window_style = 0x00000080
+    extended_style = get_window_long(hwnd, exstyle_index)
+    updated_style = (extended_style | app_window_style) & ~tool_window_style
+    if updated_style != extended_style:
+        ctypes.set_last_error(0)
+        previous_style = set_window_long(hwnd, exstyle_index, updated_style)
+        if previous_style == 0 and ctypes.get_last_error():
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not set_window_pos(hwnd, None, 0, 0, 0, 0, 0x0027):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _download_images(urls: list[str]) -> Iterator[tuple[int, bytes | None]]:
+    jobs: queue.Queue[tuple[int, str]] = queue.Queue()
+    completed: queue.Queue[tuple[int, bytes | None, Exception | None]] = queue.Queue()
+    for index, url in enumerate(urls):
+        jobs.put((index, url))
+
+    def download() -> None:
+        while True:
+            try:
+                index, url = jobs.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                completed.put((index, _download_image(url), None))
+            except Exception as error:
+                completed.put((index, None, error))
+
+    workers = [
+        threading.Thread(target=download, daemon=True)
+        for _ in range(min(8, len(urls)))
+    ]
+    for worker in workers:
+        worker.start()
+    for _ in urls:
+        index, image_bytes, error = completed.get()
+        if error is not None:
+            raise error
+        yield index, image_bytes
+    for worker in workers:
+        worker.join()
 
 
 def _mix_color(first: str, second: str, amount: float) -> str:
@@ -196,17 +264,13 @@ class RoundedPanel(tk.Frame):
     def _render_background(self, width: int, height: int) -> None:
         if width < 2 or height < 2 or (width, height) == self._rendered_size:
             return
-        scale = 2
-        image = Image.new("RGBA", (width * scale, height * scale), (0, 0, 0, 0))
+        image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         ImageDraw.Draw(image).rounded_rectangle(
-            (0, 0, width * scale - 1, height * scale - 1),
-            radius=self._radius * scale,
+            (0, 0, width - 1, height - 1),
+            radius=self._radius,
             fill=self._fill,
         )
-        photo = ImageTk.PhotoImage(
-            image.resize((width, height), Image.Resampling.LANCZOS),
-            master=self._canvas,
-        )
+        photo = ImageTk.PhotoImage(image, master=self._canvas)
         self._canvas.itemconfigure(self._background_id, image=photo)
         self._background_photo = photo
         self._rendered_size = (width, height)
@@ -1446,7 +1510,7 @@ class GuiaConquistasApp:
         _set_window_icon(self.root)
         self.root.title("TrueConquest — Guia de Conquistas")
         self.root.geometry("1120x740")
-        self.root.minsize(900, 600)
+        self.root.minsize(MAIN_MIN_WIDTH, MAIN_MIN_HEIGHT)
         self.config: Config | None = None
         self.games: list[dict[str, Any]] = []
         self.games_by_id: dict[int, dict[str, Any]] = {}
@@ -1494,11 +1558,24 @@ class GuiaConquistasApp:
         self.library_art_loading: set[int] = set()
         self.main_drag_offset: tuple[int, int] | None = None
         self.main_resize_origin: tuple[int, int, int, int] | None = None
+        self.main_resize_job: str | None = None
+        self.main_resize_size: tuple[int, int] | None = None
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.after_idle(self._ensure_taskbar_button)
         self.root.after(100, self._poll_events)
         self._load_saved_settings()
+
+    def _ensure_taskbar_button(self) -> None:
+        try:
+            _set_taskbar_app_window(self.root)
+        except (OSError, tk.TclError, ValueError) as error:
+            messagebox.showerror(
+                "Barra de tarefas",
+                f"Não foi possível exibir o TrueConquest na barra de tarefas:\n{error}",
+                parent=self.root,
+            )
 
     def _build_ui(self) -> None:
         style = ttk.Style(self.root)
@@ -1890,6 +1967,7 @@ class GuiaConquistasApp:
         resize_grip.place(relx=1, rely=1, anchor="se")
         resize_grip.bind("<ButtonPress-1>", self._start_main_resize)
         resize_grip.bind("<B1-Motion>", self._resize_main)
+        resize_grip.bind("<ButtonRelease-1>", self._finish_main_resize)
 
         self.game_title_var = tk.StringVar(value="Selecione um jogo da biblioteca")
         hero_panel = RoundedPanel(
@@ -2041,9 +2119,30 @@ class GuiaConquistasApp:
         if self.main_resize_origin is None:
             return
         start_x, start_y, start_width, start_height = self.main_resize_origin
-        width = max(900, start_width + event.x_root - start_x)
-        height = max(600, start_height + event.y_root - start_y)
-        self.root.geometry(f"{width}x{height}+{self.root.winfo_x()}+{self.root.winfo_y()}")
+        self.main_resize_size = (
+            max(MAIN_MIN_WIDTH, start_width + event.x_root - start_x),
+            max(MAIN_MIN_HEIGHT, start_height + event.y_root - start_y),
+        )
+        if self.main_resize_job is None:
+            self.main_resize_job = self.root.after(16, self._apply_main_resize)
+
+    def _apply_main_resize(self) -> None:
+        self.main_resize_job = None
+        size = self.main_resize_size
+        self.main_resize_size = None
+        if size is None:
+            return
+        width, height = size
+        self.root.geometry(
+            f"{width}x{height}+{self.root.winfo_x()}+{self.root.winfo_y()}"
+        )
+
+    def _finish_main_resize(self, _event: tk.Event) -> None:
+        if self.main_resize_job is not None:
+            self.root.after_cancel(self.main_resize_job)
+            self.main_resize_job = None
+        self._apply_main_resize()
+        self.main_resize_origin = None
 
     def _load_saved_settings(self) -> None:
         try:
@@ -2508,18 +2607,14 @@ class GuiaConquistasApp:
         ).start()
 
     def _download_library_artwork(self, games: list[dict[str, Any]]) -> None:
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            jobs = {
-                executor.submit(
-                    _download_image,
-                    f"https://cdn.akamai.steamstatic.com/steam/apps/{game['appid']}/header.jpg",
-                ): game["appid"]
-                for game in games
-            }
-            for future in as_completed(jobs):
-                self.events.put(
-                    ("library_artwork", (jobs[future], future.result()))
-                )
+        urls = [
+            f"https://cdn.akamai.steamstatic.com/steam/apps/{game['appid']}/header.jpg"
+            for game in games
+        ]
+        for index, image_bytes in _download_images(urls):
+            self.events.put(
+                ("library_artwork", (games[index]["appid"], image_bytes))
+            )
 
     @staticmethod
     def _photo_from_bytes(
@@ -2562,14 +2657,18 @@ class GuiaConquistasApp:
     ) -> None:
         game_image = _load_image_bytes(game.get("image_path"), data["header_url"])
         achievement_bytes: list[bytes | None] = [None] * len(data["achievements"])
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            jobs = {
-                executor.submit(_download_image, achievement["icon_url"]): index
-                for index, achievement in enumerate(data["achievements"])
-                if achievement.get("icon_url")
-            }
-            for future in as_completed(jobs):
-                achievement_bytes[jobs[future]] = future.result()
+        icon_urls = [
+            achievement["icon_url"]
+            for achievement in data["achievements"]
+            if achievement.get("icon_url")
+        ]
+        achievement_indexes = [
+            index
+            for index, achievement in enumerate(data["achievements"])
+            if achievement.get("icon_url")
+        ]
+        for index, image_bytes in _download_images(icon_urls):
+            achievement_bytes[achievement_indexes[index]] = image_bytes
         self.events.put(("artwork", (app_id, game_image, achievement_bytes)))
 
     def _on_game_selected(self, event: tk.Event) -> None:
@@ -3447,13 +3546,16 @@ class GuiaConquistasApp:
         self.config = updated_config
 
     def close(self) -> None:
-        if self.overlay_position_job is not None:
-            self.root.after_cancel(self.overlay_position_job)
-        self._save_overlay_opacity()
-        self._stop_overlay_animation()
-        if self.hotkey_handle is not None:
-            keyboard.remove_hotkey(self.hotkey_handle)
-        self.root.destroy()
+        try:
+            if self.overlay_position_job is not None:
+                self.root.after_cancel(self.overlay_position_job)
+            self._save_overlay_opacity()
+            self._stop_overlay_animation()
+            if self.hotkey_handle is not None:
+                keyboard.remove_hotkey(self.hotkey_handle)
+                self.hotkey_handle = None
+        finally:
+            self.root.destroy()
 
 
 def main() -> None:

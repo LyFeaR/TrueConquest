@@ -16,6 +16,7 @@ Aplicativo desktop para Windows que consulta conquistas da Steam, exibe o progre
 - Overlay semitransparente, móvel e redimensionável, com posição e tamanho salvos e controle de transparência pela engrenagem.
 - Borda RGB animada enquanto o Gemini analisa a tela.
 - Interface principal e overlay usam a mesma paleta e identidade visual, com janela sem bordas, cartões e controles arredondados e barras em gradiente que ficam mais intensas conforme a conclusão avança.
+- A janela principal permanece acessível pela barra de tarefas do Windows, mesmo sem bordas.
 - Chaves salvas localmente, criptografadas pelo Windows DPAPI.
 
 > Jogos compartilhados podem ser encontrados pela instalação local, mas a Steam pode não disponibilizar as estatísticas de conquistas do perfil para todos eles.
@@ -54,7 +55,7 @@ O executável será criado em `dist\TrueConquest.exe`. A pasta `dist` é ignorad
 
 1. Configure as chaves e selecione um jogo.
 2. Pressione **F9** (ou o atalho configurado) para capturar a tela e pedir sugestões ao Gemini.
-3. Arraste a barra superior para mover a janela principal; use o puxador no canto inferior direito para redimensioná-la.
+3. Arraste a barra superior para mover a janela principal; use o puxador no canto inferior direito para redimensioná-la (mínimo de 1000 x 700).
 4. Ao carregar um jogo, o overlay mostra conquistas pendentes. A Steam não fornece progresso parcial para a maioria das conquistas; antes da análise, a lista não representa uma ordem de proximidade.
 5. Pressione **F9** para a IA avaliar a captura e ordenar até três sugestões. Enquanto ela processa, uma faixa RGB percorre a borda do overlay.
 6. Mova o painel pelo cabeçalho e redimensione pelo puxador no canto inferior direito. A posição e as dimensões ficam salvas.
@@ -96,6 +97,7 @@ Windows desktop application that fetches Steam achievements, displays game progr
 - Adjustable overlay transparency from its settings gear.
 - Animated RGB border while Gemini analyzes the screen.
 - Main window and overlay share the same visual style, with a borderless window, rounded cards and controls, and progress bars that gain color intensity as completion increases.
+- The main window remains available from the Windows taskbar despite being borderless.
 - API keys stored locally and encrypted via Windows DPAPI.
 
 > Shared games can be detected via local installation, though Steam may not provide profile achievement statistics for all of them.
@@ -134,7 +136,7 @@ The executable will be created at `dist\TrueConquest.exe`. The `dist` folder is 
 
 1. Configure your keys and select a game.
 2. Press **F9** (or your configured hotkey) to capture the screen and request suggestions from Gemini.
-3. Drag the main window's top bar to move it; use the handle in the lower-right corner to resize it.
+3. Drag the main window's top bar to move it; use the handle in the lower-right corner to resize it (minimum size: 1000 x 700).
 4. Once a game loads, the overlay shows pending achievements. Steam does not provide partial progress for most achievements, so this initial list is not ranked by closeness.
 5. Press **F9** to have the AI analyze the screenshot and order up to three suggestions. A moving RGB accent appears around the overlay while it processes.
 6. Move the panel by dragging its top bar and resize it with the handle in the lower-right corner. Position and size are saved.
