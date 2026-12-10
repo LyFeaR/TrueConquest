@@ -1,5 +1,6 @@
 import ctypes
 import json
+import math
 import os
 import queue
 import re
@@ -18,12 +19,833 @@ import keyboard
 import mss
 import requests
 from google import genai
-from PIL import Image, ImageOps, ImageTk, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageOps, ImageTk, UnidentifiedImageError
 
 
 STEAM_API_URL = "https://api.steampowered.com"
 MAX_CONQUISTAS_PARA_IA = 60
 CONFIG_MAGIC = b"TRUECONQUEST1\0"
+STEAM_THEME = {
+    "window": "#171a21",
+    "header": "#101820",
+    "panel": "#1b2838",
+    "card": "#202d3d",
+    "card_hover": "#25364a",
+    "field": "#0f1923",
+    "border": "#2b3a4b",
+    "text": "#c7d5e0",
+    "muted": "#8f98a0",
+    "accent": "#66c0f4",
+    "accent_dark": "#2a475e",
+    "accent_hover": "#3b6481",
+    "success": "#a4d007",
+    "warning": "#f5c46b",
+}
+OVERLAY_THEME = {
+    "background": "#172126",
+    "header": "#202c32",
+    "card": "#223137",
+    "border": "#3a4b51",
+    "text": "#e6ecee",
+    "muted": "#aab6ba",
+    "accent": "#8bd1dd",
+}
+
+
+def _mix_color(first: str, second: str, amount: float) -> str:
+    amount = max(0.0, min(1.0, amount))
+    first_rgb = tuple(int(first[index : index + 2], 16) for index in (1, 3, 5))
+    second_rgb = tuple(int(second[index : index + 2], 16) for index in (1, 3, 5))
+    channels = (
+        round(start + (end - start) * amount)
+        for start, end in zip(first_rgb, second_rgb)
+    )
+    return "#" + "".join(f"{channel:02x}" for channel in channels)
+
+
+def _progress_gradient_colors(
+    value: float,
+    muted_color: str,
+    strong_color: str,
+) -> tuple[str, str]:
+    progress = max(0.0, min(1.0, value / 100))
+    intensity = 0.2 + 0.8 * progress
+    return (
+        _mix_color(muted_color, strong_color, intensity * 0.68),
+        _mix_color(muted_color, strong_color, min(1.0, intensity + 0.18)),
+    )
+
+
+def _rounded_style_image(
+    master: tk.Misc,
+    fill: str,
+    size: tuple[int, int],
+    radius: int,
+    outline: str | None = None,
+    background: str | None = None,
+) -> ImageTk.PhotoImage:
+    scale = 3
+    image = Image.new(
+        "RGBA",
+        (size[0] * scale, size[1] * scale),
+        background or (0, 0, 0, 0),
+    )
+    options: dict[str, Any] = {"fill": fill}
+    if outline is not None:
+        options["outline"] = outline
+        options["width"] = 2 * scale
+    ImageDraw.Draw(image).rounded_rectangle(
+        (0, 0, size[0] * scale - 1, size[1] * scale - 1),
+        radius=radius * scale,
+        **options,
+    )
+    return ImageTk.PhotoImage(
+        image.resize(size, Image.Resampling.LANCZOS),
+        master=master,
+    )
+
+
+class RoundedPanel(tk.Frame):
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        fill: str,
+        background: str,
+        style: str,
+        padding: int = 16,
+        radius: int = 18,
+        content_background: str | None = None,
+    ) -> None:
+        super().__init__(
+            master,
+            background=background,
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        self._fill = fill
+        self._radius = radius
+        self._rendered_size: tuple[int, int] | None = None
+        self._background_photo: ImageTk.PhotoImage | None = None
+        self._canvas = tk.Canvas(
+            self,
+            background=background,
+            borderwidth=0,
+            highlightthickness=0,
+            takefocus=0,
+            width=1,
+            height=1,
+        )
+        self._canvas.grid(row=0, column=0, sticky="nsew")
+        self._background_id = self._canvas.create_image(0, 0, anchor="nw")
+        content_padding = max(0, padding - 8)
+        if content_background is None:
+            self.content = ttk.Frame(
+                self,
+                style=style,
+                padding=content_padding,
+            )
+        else:
+            self.content = tk.Frame(
+                self,
+                background=content_background,
+                borderwidth=0,
+                highlightthickness=0,
+                padx=content_padding,
+                pady=content_padding,
+            )
+        self.content.grid(
+            row=0,
+            column=0,
+            sticky="nsew",
+            padx=8,
+            pady=8,
+        )
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+        self._canvas.bind("<Configure>", self._on_configure, add="+")
+
+    def _on_configure(self, event: tk.Event) -> None:
+        self._render_background(event.width, event.height)
+
+    def _render_background(self, width: int, height: int) -> None:
+        if width < 2 or height < 2 or (width, height) == self._rendered_size:
+            return
+        scale = 2
+        image = Image.new("RGBA", (width * scale, height * scale), (0, 0, 0, 0))
+        ImageDraw.Draw(image).rounded_rectangle(
+            (0, 0, width * scale - 1, height * scale - 1),
+            radius=self._radius * scale,
+            fill=self._fill,
+        )
+        photo = ImageTk.PhotoImage(
+            image.resize((width, height), Image.Resampling.LANCZOS),
+            master=self._canvas,
+        )
+        self._canvas.itemconfigure(self._background_id, image=photo)
+        self._background_photo = photo
+        self._rendered_size = (width, height)
+
+    def set_fill(self, fill: str) -> None:
+        if self._fill == fill:
+            return
+        self._fill = fill
+        self._rendered_size = None
+        self._render_background(self._canvas.winfo_width(), self._canvas.winfo_height())
+
+
+class RoundedBadge(tk.Canvas):
+    def __init__(
+        self,
+        master: tk.Misc,
+        text: str,
+        *,
+        fill: str,
+        foreground: str,
+        background: str,
+        width: int = 104,
+        height: int = 27,
+    ) -> None:
+        super().__init__(
+            master,
+            width=width,
+            height=height,
+            background=background,
+            borderwidth=0,
+            highlightthickness=0,
+            takefocus=0,
+        )
+        self._background_photo = _rounded_style_image(
+            self,
+            fill,
+            (width, height),
+            height // 2,
+            background=background,
+        )
+        self.create_image(0, 0, image=self._background_photo, anchor="nw")
+        self._text_id = self.create_text(
+            width // 2,
+            height // 2,
+            text=text,
+            fill=foreground,
+            font=("Segoe UI", 8, "bold"),
+        )
+
+    def set_text(self, text: str, foreground: str) -> None:
+        self.itemconfigure(self._text_id, text=text, fill=foreground)
+
+    def set_fill(self, fill: str, background: str, foreground: str) -> None:
+        width = int(self.cget("width"))
+        height = int(self.cget("height"))
+        self._background_photo = _rounded_style_image(
+            self,
+            fill,
+            (width, height),
+            height // 2,
+            background=background,
+        )
+        self.itemconfigure(self.find_all()[0], image=self._background_photo)
+        self.configure(background=background)
+        self.itemconfigure(self._text_id, fill=foreground)
+
+
+class RoundedCheckbutton(tk.Frame):
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        text: str,
+        variable: tk.BooleanVar,
+        command: Callable[[], None],
+        background: str,
+        foreground: str,
+        accent: str,
+    ) -> None:
+        super().__init__(
+            master,
+            background=background,
+            borderwidth=0,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        self._variable = variable
+        self._command = command
+        self._background = background
+        self._foreground = foreground
+        self._accent = accent
+        self._indicator = tk.Label(
+            self,
+            background=background,
+            borderwidth=0,
+            cursor="hand2",
+        )
+        self._indicator.pack(side="left", padx=(0, 7))
+        self._label = tk.Label(
+            self,
+            text=text,
+            background=background,
+            foreground=foreground,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        self._label.pack(side="left")
+        for widget in (self, self._indicator, self._label):
+            widget.bind("<Button-1>", self._toggle, add="+")
+        self._update_indicator()
+
+    def _toggle(self, _event: tk.Event) -> None:
+        self._variable.set(not self._variable.get())
+        self._update_indicator()
+        self._command()
+
+    def _update_indicator(self) -> None:
+        scale = 3
+        size = 18
+        image = Image.new("RGBA", (size * scale, size * scale), self._background)
+        draw = ImageDraw.Draw(image)
+        if self._variable.get():
+            draw.rounded_rectangle(
+                (1, 1, size * scale - 2, size * scale - 2),
+                radius=5 * scale,
+                fill=self._accent,
+            )
+            draw.line(
+                (
+                    (4 * scale, 9 * scale),
+                    (7 * scale, 12 * scale),
+                    (14 * scale, 5 * scale),
+                ),
+                fill=self._background,
+                width=2 * scale,
+                joint="curve",
+            )
+        else:
+            draw.rounded_rectangle(
+                (1, 1, size * scale - 2, size * scale - 2),
+                radius=5 * scale,
+                fill=self._background,
+                outline=self._muted_color(),
+                width=2 * scale,
+            )
+        photo = ImageTk.PhotoImage(
+            image.resize((size, size), Image.Resampling.LANCZOS),
+            master=self,
+        )
+        self._indicator.configure(image=photo)
+        self._indicator.image = photo
+
+    def _muted_color(self) -> str:
+        return _mix_color(self._background, self._foreground, 0.55)
+
+
+class RoundedList(tk.Frame):
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        background: str,
+        card_color: str,
+        selected_color: str,
+        text_color: str,
+        muted_color: str,
+        accent_color: str,
+        success_color: str,
+        warning_color: str,
+        kind: str,
+    ) -> None:
+        super().__init__(
+            master,
+            background=background,
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        self._background = background
+        self._card_color = card_color
+        self._selected_color = selected_color
+        self._text_color = text_color
+        self._muted_color = muted_color
+        self._accent_color = accent_color
+        self._success_color = success_color
+        self._warning_color = warning_color
+        self._kind = kind
+        self._items: dict[str, dict[str, Any]] = {}
+        self._order: list[str] = []
+        self._selection: str | None = None
+        self._bindings: dict[str, list[Callable[[tk.Event], None]]] = {}
+        self._tags: dict[str, dict[str, Any]] = {}
+        self._yscrollcommand: Callable[[float, float], None] | None = None
+        self._canvas = tk.Canvas(
+            self,
+            background=background,
+            borderwidth=0,
+            highlightthickness=0,
+            takefocus=0,
+        )
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self._rows_frame = tk.Frame(
+            self._canvas,
+            background=background,
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        self._window_id = self._canvas.create_window(
+            0,
+            0,
+            anchor="nw",
+            window=self._rows_frame,
+        )
+        self._canvas.configure(
+            yscrollcommand=lambda first, last: self._on_canvas_scroll(first, last)
+        )
+        self._scrollbar = tk.Canvas(
+            self,
+            width=12,
+            background=background,
+            borderwidth=0,
+            highlightthickness=0,
+            takefocus=0,
+            cursor="hand2",
+        )
+        self._scrollbar.pack(side="right", fill="y", padx=(5, 0))
+        self._scrollbar_thumb_id: int | None = None
+        self._scrollbar.bind("<ButtonPress-1>", self._start_scrollbar_drag)
+        self._scrollbar.bind("<B1-Motion>", self._drag_scrollbar)
+        self._canvas.bind("<Configure>", self._on_canvas_configure, add="+")
+        self._rows_frame.bind("<Configure>", self._on_rows_configure, add="+")
+        self.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        self._canvas.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        self._rows_frame.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        self._scrollbar_drag_y: int | None = None
+
+    def _on_canvas_scroll(self, first: str, last: str) -> None:
+        self._draw_scrollbar()
+        if self._yscrollcommand is not None:
+            self._yscrollcommand(float(first), float(last))
+
+    def _on_canvas_configure(self, event: tk.Event) -> None:
+        self._canvas.itemconfigure(self._window_id, width=event.width)
+        self._draw_scrollbar()
+
+    def _on_rows_configure(self, _event: tk.Event) -> None:
+        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+        self._draw_scrollbar()
+
+    def _draw_scrollbar(self) -> None:
+        height = self._scrollbar.winfo_height()
+        width = self._scrollbar.winfo_width()
+        if height < 8 or width < 4:
+            return
+        self._scrollbar.delete("all")
+        self._scrollbar.create_line(
+            width // 2,
+            5,
+            width // 2,
+            height - 5,
+            fill=self._card_color,
+            width=4,
+            capstyle=tk.ROUND,
+        )
+        total_height = max(1, self._rows_frame.winfo_reqheight())
+        visible_height = max(1, self._canvas.winfo_height())
+        if total_height <= visible_height:
+            self._scrollbar_thumb_id = None
+            return
+        first, _last = self._canvas.yview()
+        thumb_height = max(28, round(height * visible_height / total_height))
+        thumb_top = round(first * height)
+        thumb_bottom = min(height - 2, thumb_top + thumb_height)
+        self._scrollbar_thumb_id = self._scrollbar.create_line(
+            width // 2,
+            thumb_top + 2,
+            width // 2,
+            thumb_bottom - 2,
+            fill=self._accent_color,
+            width=6,
+            capstyle=tk.ROUND,
+        )
+
+    def _start_scrollbar_drag(self, event: tk.Event) -> None:
+        self._scrollbar_drag_y = event.y
+        self._scrollbar_to(event.y)
+
+    def _drag_scrollbar(self, event: tk.Event) -> None:
+        if self._scrollbar_drag_y is None:
+            return
+        self._scrollbar_drag_y = event.y
+        self._scrollbar_to(event.y)
+
+    def _scrollbar_to(self, y: int) -> None:
+        height = max(1, self._scrollbar.winfo_height())
+        self._canvas.yview_moveto(max(0.0, min(1.0, y / height)))
+        self._draw_scrollbar()
+
+    def _on_mousewheel(self, event: tk.Event) -> str:
+        self._canvas.yview_scroll(-int(event.delta / 120), "units")
+        self._draw_scrollbar()
+        return "break"
+
+    def yview(self, *args: Any) -> tuple[float, float] | None:
+        if args:
+            self._canvas.yview(*args)
+            self._draw_scrollbar()
+            return None
+        return self._canvas.yview()
+
+    def configure(self, cnf: Any = None, **kwargs: Any) -> Any:
+        callback = kwargs.pop("yscrollcommand", None)
+        if callback is not None:
+            self._yscrollcommand = callback
+        return super().configure(cnf, **kwargs)
+
+    config = configure
+
+    def bind(self, sequence: str | None = None, func: Callable[..., Any] | None = None, add: str | None = None) -> Any:
+        if sequence == "<<TreeviewSelect>>" and func is not None:
+            self._bindings.setdefault(sequence, []).append(func)
+            return None
+        return super().bind(sequence, func, add)
+
+    def heading(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def column(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def tag_configure(self, tag: str, **kwargs: Any) -> None:
+        self._tags[tag] = kwargs
+
+    def get_children(self, _item: str = "") -> tuple[str, ...]:
+        return tuple(self._order)
+
+    def exists(self, iid: str) -> bool:
+        return iid in self._items
+
+    def selection(self) -> tuple[str, ...]:
+        return (self._selection,) if self._selection is not None else ()
+
+    def selection_set(self, iid: str) -> None:
+        if iid in self._items:
+            self._selection = iid
+            self._update_row_styles()
+
+    def see(self, iid: str) -> None:
+        if iid not in self._order:
+            return
+        row = self._items[iid]["row"]
+        row_top = row.winfo_y()
+        row_bottom = row_top + row.winfo_height()
+        visible_top = self._canvas.canvasy(0)
+        visible_bottom = visible_top + self._canvas.winfo_height()
+        if row_top < visible_top:
+            self._canvas.yview_moveto(row_top / max(1, self._rows_frame.winfo_height()))
+        elif row_bottom > visible_bottom:
+            self._canvas.yview_moveto(
+                max(
+                    0.0,
+                    (row_bottom - self._canvas.winfo_height())
+                    / max(1, self._rows_frame.winfo_height()),
+                )
+            )
+        self._draw_scrollbar()
+
+    def delete(self, *items: str) -> None:
+        targets = list(self._order) if items == ("",) else list(items)
+        for iid in targets:
+            item = self._items.pop(iid, None)
+            if item is None:
+                continue
+            item["row"].destroy()
+            self._order.remove(iid)
+            if self._selection == iid:
+                self._selection = None
+        self._on_rows_configure(None)
+
+    def insert(
+        self,
+        _parent: str,
+        index: str | int,
+        iid: str | None = None,
+        **options: Any,
+    ) -> str:
+        item_id = iid or f"item-{len(self._items)}"
+        if item_id in self._items:
+            self.delete(item_id)
+        item: dict[str, Any] = {
+            "text": options.get("text", ""),
+            "values": tuple(options.get("values", ())),
+            "tags": tuple(options.get("tags", ())),
+            "image": options.get("image"),
+            "options": dict(options),
+            "row": None,
+            "badge": None,
+        }
+        position = len(self._order) if index == "end" else int(index)
+        self._order.insert(max(0, min(position, len(self._order))), item_id)
+        self._items[item_id] = item
+        self._render_row(item_id)
+        return item_id
+
+    def item(self, iid: str, option: str | None = None, **kwargs: Any) -> Any:
+        item = self._items[iid]
+        if kwargs:
+            item.update(kwargs)
+            item["options"].update(kwargs)
+            self._render_row(iid)
+        if option:
+            return item.get(option)
+        return dict(item)
+
+    def _render_row(self, iid: str) -> None:
+        item = self._items[iid]
+        old_row = item["row"]
+        if old_row is not None:
+            old_row.destroy()
+        row_fill = self._selected_color if iid == self._selection else self._card_color
+        row = RoundedPanel(
+            self._rows_frame,
+            fill=row_fill,
+            background=self._background,
+            style="PanelContent.TFrame",
+            padding=10,
+            radius=12,
+            content_background=row_fill,
+        )
+        row.pack(fill="x", padx=(2, 6), pady=4)
+        row.content.columnconfigure(1, weight=1)
+        image = item.get("image")
+        image_label = tk.Label(
+            row.content,
+            text="" if image is not None else ("S" if self._kind == "achievement" else "TC"),
+            image=image if image is not None else "",
+            bg=row_fill,
+            fg=self._accent_color,
+            font=("Segoe UI", 9, "bold"),
+            width=(0 if image is not None else (6 if self._kind == "achievement" else 5)),
+            height=(0 if image is not None else 3),
+        )
+        image_label.grid(row=0, column=0, rowspan=2, padx=(2, 10), sticky="w")
+        text_label = tk.Label(
+            row.content,
+            text=item["text"],
+            bg=row_fill,
+            fg=self._text_color,
+            anchor="w",
+            justify="left",
+            wraplength=500,
+            font=("Segoe UI", 9, "bold"),
+        )
+        text_label.grid(row=0, column=1, sticky="ew")
+        values = item["values"]
+        secondary = " · ".join(str(value) for value in values if str(value))
+        detail_label = tk.Label(
+            row.content,
+            text=secondary,
+            bg=row_fill,
+            fg=self._muted_color,
+            anchor="w",
+            font=("Segoe UI", 8),
+        )
+        badge = None
+        if self._kind == "achievement" and values:
+            status = str(values[0])
+            status_color = (
+                self._success_color
+                if status == "Desbloqueada"
+                else self._warning_color
+            )
+            detail_label.configure(text="")
+            badge = RoundedBadge(
+                row.content,
+                status.upper(),
+                fill=_mix_color(row_fill, status_color, 0.2),
+                foreground=status_color,
+                background=row_fill,
+                width=110,
+            )
+            badge.grid(row=0, column=2, rowspan=2, padx=(10, 4), sticky="e")
+        else:
+            detail_label.grid(row=1, column=1, sticky="ew", pady=(3, 0))
+        item["row"] = row
+        item["badge"] = badge
+        widgets = [row, row.content, image_label, text_label, detail_label]
+        if badge is not None:
+            widgets.append(badge)
+        for widget in widgets:
+            widget.bind("<Button-1>", lambda _event, selected=iid: self._select(selected), add="+")
+            widget.bind("<MouseWheel>", self._on_mousewheel, add="+")
+            widget.bind("<Enter>", lambda _event, selected=iid: self._set_hover(selected, True), add="+")
+            widget.bind("<Leave>", lambda event, selected=iid: self._leave_row(selected, event), add="+")
+        if old_row is not None:
+            self._repack_rows()
+
+    def _repack_rows(self) -> None:
+        for item in self._items.values():
+            item["row"].pack_forget()
+        for iid in self._order:
+            self._items[iid]["row"].pack(fill="x", padx=(2, 6), pady=4)
+        self._rows_frame.update_idletasks()
+        self._on_rows_configure(None)
+
+    def _select(self, iid: str) -> None:
+        self._selection = iid
+        self._update_row_styles()
+        event = tk.Event()
+        event.widget = self
+        for callback in self._bindings.get("<<TreeviewSelect>>", []):
+            callback(event)
+
+    def _set_hover(self, iid: str, entering: bool) -> None:
+        if iid not in self._items or iid == self._selection:
+            return
+        fill = self._selected_color if entering else self._card_color
+        self._set_row_fill(self._items[iid], fill)
+
+    def _leave_row(self, iid: str, event: tk.Event) -> None:
+        item = self._items.get(iid)
+        if item is None:
+            return
+        row = item["row"]
+        left, top = row.winfo_rootx(), row.winfo_rooty()
+        right, bottom = left + row.winfo_width(), top + row.winfo_height()
+        if left <= event.x_root < right and top <= event.y_root < bottom:
+            return
+        self._set_hover(iid, False)
+
+    def _update_row_styles(self) -> None:
+        for iid, item in self._items.items():
+            fill = self._selected_color if iid == self._selection else self._card_color
+            self._set_row_fill(item, fill)
+
+    def _set_row_fill(self, item: dict[str, Any], fill: str) -> None:
+        row = item["row"]
+        row.set_fill(fill)
+        row.content.configure(background=fill)
+        for child in row.content.winfo_children():
+            if isinstance(child, tk.Label):
+                child.configure(background=fill)
+            elif isinstance(child, RoundedBadge):
+                status = str(item["values"][0])
+                status_color = (
+                    self._success_color
+                    if status == "Desbloqueada"
+                    else self._warning_color
+                )
+                child.set_fill(
+                    _mix_color(fill, status_color, 0.2),
+                    fill,
+                    status_color,
+                )
+
+    def _on_scrollbar_configure(self, _event: tk.Event) -> None:
+        self._draw_scrollbar()
+
+
+class GradientProgressbar(tk.Canvas):
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        background: str,
+        track_color: str,
+        muted_color: str,
+        strong_color: str,
+        height: int = 12,
+    ) -> None:
+        super().__init__(
+            master,
+            background=background,
+            borderwidth=0,
+            highlightthickness=0,
+            width=1,
+            height=height,
+            takefocus=0,
+        )
+        self._track_color = track_color
+        self._muted_color = muted_color
+        self._strong_color = strong_color
+        self._value = 0.0
+        self._photo: ImageTk.PhotoImage | None = None
+        self._image_id = self.create_image(0, 0, anchor="nw")
+        self._rendered_size: tuple[int, int, float] | None = None
+        self.bind("<Configure>", self._on_configure, add="+")
+
+    def set(self, value: float) -> None:
+        progress = float(value)
+        if not math.isfinite(progress):
+            raise ValueError("O progresso deve ser um número finito.")
+        self._value = max(0.0, min(100.0, progress))
+        self._draw()
+
+    def _on_configure(self, event: tk.Event) -> None:
+        self._draw(event.width, event.height)
+
+    def _draw(self, width: int | None = None, height: int | None = None) -> None:
+        width = width or self.winfo_width()
+        height = height or self.winfo_height()
+        size = (width, height, self._value)
+        if width < 2 or height < 2 or size == self._rendered_size:
+            return
+        scale = 2
+        inset = scale
+        image_width, image_height = width * scale, height * scale
+        image = Image.new(
+            "RGBA",
+            (image_width, image_height),
+            self.cget("background"),
+        )
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle(
+            (inset, inset, image_width - inset - 1, image_height - inset - 1),
+            radius=max(1, (image_height - inset * 2) // 2),
+            fill=self._track_color,
+        )
+
+        available_width = max(0, width - 2)
+        fill_width = round(available_width * self._value / 100)
+        if fill_width:
+            pixel_width = fill_width * scale
+            fill_height = (height - 2) * scale
+            start_color, end_color = _progress_gradient_colors(
+                self._value,
+                self._muted_color,
+                self._strong_color,
+            )
+            gradient = Image.new("RGB", (pixel_width, 1))
+            gradient.putdata(
+                [
+                    tuple(
+                        int(color[index : index + 2], 16)
+                        for index in (1, 3, 5)
+                    )
+                    for color in (
+                        _mix_color(
+                            start_color,
+                            end_color,
+                            pixel / max(1, pixel_width - 1),
+                        )
+                        for pixel in range(pixel_width)
+                    )
+                ]
+            )
+            gradient = gradient.resize(
+                (pixel_width, fill_height),
+                Image.Resampling.NEAREST,
+            )
+            mask = Image.new("L", (pixel_width, fill_height), 0)
+            ImageDraw.Draw(mask).rounded_rectangle(
+                (0, 0, pixel_width - 1, fill_height - 1),
+                radius=min(fill_height // 2, pixel_width // 2),
+                fill=255,
+            )
+            image.paste(gradient, (inset, inset), mask)
+
+        photo = ImageTk.PhotoImage(
+            image.resize((width, height), Image.Resampling.LANCZOS),
+            master=self,
+        )
+        self.itemconfigure(self._image_id, image=photo)
+        self._photo = photo
+        self._rendered_size = size
 
 
 @dataclass(frozen=True)
@@ -35,6 +857,9 @@ class Config:
     atalho: str = "f9"
     overlay_x: int = 40
     overlay_y: int = 40
+    overlay_width: int = 400
+    overlay_height: int = 460
+    overlay_opacity: int = 90
 
     @classmethod
     def create(
@@ -46,6 +871,9 @@ class Config:
         atalho: str,
         overlay_x: int = 40,
         overlay_y: int = 40,
+        overlay_width: int = 400,
+        overlay_height: int = 460,
+        overlay_opacity: int = 90,
     ) -> "Config":
         steam_api_key = steam_api_key.strip()
         steam_id = steam_id.strip()
@@ -60,6 +888,15 @@ class Config:
             raise ValueError("Informe uma tecla de atalho.")
         if type(overlay_x) is not int or type(overlay_y) is not int:
             raise ValueError("A posição do overlay deve usar coordenadas inteiras.")
+        if (
+            type(overlay_width) is not int
+            or type(overlay_height) is not int
+            or overlay_width < 360
+            or overlay_height < 340
+        ):
+            raise ValueError("O tamanho do overlay deve ser de pelo menos 360 x 340.")
+        if type(overlay_opacity) is not int or not 40 <= overlay_opacity <= 100:
+            raise ValueError("A transparência do overlay deve estar entre 40% e 100%.")
         return cls(
             steam_api_key=steam_api_key,
             steam_id=steam_id,
@@ -68,6 +905,9 @@ class Config:
             atalho=atalho.strip().lower(),
             overlay_x=overlay_x,
             overlay_y=overlay_y,
+            overlay_width=overlay_width,
+            overlay_height=overlay_height,
+            overlay_opacity=overlay_opacity,
         )
 
 
@@ -167,6 +1007,9 @@ def salvar_config(config: Config) -> None:
             "atalho": config.atalho,
             "overlay_x": config.overlay_x,
             "overlay_y": config.overlay_y,
+            "overlay_width": config.overlay_width,
+            "overlay_height": config.overlay_height,
+            "overlay_opacity": config.overlay_opacity,
         }
     ).encode("utf-8")
     encrypted = CONFIG_MAGIC + _dpapi_transform(payload, protect=True)
@@ -183,6 +1026,14 @@ def carregar_config() -> Config:
     values = json.loads(payload.decode("utf-8"))
     if not isinstance(values, dict):
         raise ValueError("O arquivo local de configuração está inválido.")
+    overlay_width = values.get("overlay_width", 400)
+    overlay_height = values.get("overlay_height", 460)
+    overlay_opacity = values.get("overlay_opacity", 90)
+    if (
+        "overlay_opacity" not in values
+        and (overlay_width, overlay_height) == (530, 520)
+    ):
+        overlay_width, overlay_height = 400, 460
     return Config.create(
         values.get("steam_api_key", ""),
         values.get("steam_id", ""),
@@ -191,6 +1042,9 @@ def carregar_config() -> Config:
         values.get("atalho", "f9"),
         values.get("overlay_x", 40),
         values.get("overlay_y", 40),
+        overlay_width,
+        overlay_height,
+        overlay_opacity,
     )
 
 
@@ -462,6 +1316,24 @@ def buscar_dados_jogo(
     }
 
 
+def _rank_ai_recommendations(
+    response_text: str,
+    achievements: list[dict[str, Any]],
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    folded_response = response_text.casefold()
+    ranked = []
+    for index, achievement in enumerate(achievements):
+        if achievement.get("unlocked"):
+            continue
+        name = str(achievement.get("name") or "").strip()
+        position = folded_response.find(name.casefold()) if name else -1
+        if position >= 0:
+            ranked.append((position, index, achievement))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    return [achievement for _, _, achievement in ranked[:limit]]
+
+
 def _download_image(url: str) -> bytes | None:
     try:
         response = requests.get(url, timeout=(4, 8))
@@ -519,7 +1391,8 @@ Estas são algumas conquistas que ainda estão bloqueadas:
 
 Escolha até 3 conquistas que pareçam mais próximas ou viáveis de concluir
 com base no que aparece na captura e nas descrições. Liste em ordem, começando
-pela mais próxima, e explique passos curtos e práticos para cada uma.
+pela mais próxima. Comece cada item pelo nome exato da conquista e explique
+passos curtos e práticos para cada uma.
 Não trate conquistas já desbloqueadas como pendentes. Se a imagem não der
 informação suficiente para estimar o progresso, diga isso e não invente
 detalhes do jogo.
@@ -555,7 +1428,30 @@ class GuiaConquistasApp:
         self.settings_window: tk.Toplevel | None = None
         self.overlay_window: tk.Toplevel | None = None
         self.overlay_text: scrolledtext.ScrolledText | None = None
+        self.overlay_border_canvas: tk.Canvas | None = None
+        self.overlay_panel_window_id: int | None = None
+        self.overlay_header: tk.Frame | None = None
+        self.overlay_settings_frame: tk.Frame | None = None
+        self.overlay_opacity_scale: tk.Scale | None = None
+        self.overlay_opacity_label: tk.Label | None = None
+        self.overlay_settings_visible = False
+        self.overlay_drag_offset: tuple[int, int] | None = None
+        self.overlay_resize_origin: tuple[int, int, int, int] | None = None
+        self.overlay_game_label: tk.Label | None = None
+        self.overlay_progress: GradientProgressbar | None = None
+        self.overlay_status_label: tk.Label | None = None
+        self.overlay_rows_frame: tk.Frame | None = None
+        self.overlay_section_label: tk.Label | None = None
+        self.overlay_image_refs: list[ImageTk.PhotoImage] = []
         self.overlay_position_job: str | None = None
+        self.overlay_animation_job: str | None = None
+        self.overlay_animation_step = 0
+        self.overlay_is_thinking = False
+        self.overlay_game_id: int | None = None
+        self.overlay_recommendations: list[dict[str, Any]] = []
+        self.overlay_ai_text = ""
+        self.overlay_hidden = False
+        self.guiding_app_id: int | None = None
         self.hotkey_handle: Any = None
         self.library_loaded = False
         self.library_photo_refs: dict[int, ImageTk.PhotoImage] = {}
@@ -566,6 +1462,8 @@ class GuiaConquistasApp:
         ] = {}
         self.artwork_loading: set[int] = set()
         self.library_art_loading: set[int] = set()
+        self.main_drag_offset: tuple[int, int] | None = None
+        self.main_resize_origin: tuple[int, int, int, int] | None = None
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -576,150 +1474,428 @@ class GuiaConquistasApp:
         style = ttk.Style(self.root)
         if "clam" in style.theme_names():
             style.theme_use("clam")
-        background = "#10141c"
-        card = "#191f2a"
-        foreground = "#ecf1f8"
-        muted = "#9ca9bb"
-        accent = "#67e8c1"
+        background = OVERLAY_THEME["background"]
+        header_color = OVERLAY_THEME["header"]
+        panel = OVERLAY_THEME["header"]
+        card = OVERLAY_THEME["card"]
+        foreground = OVERLAY_THEME["text"]
+        muted = OVERLAY_THEME["muted"]
+        accent = OVERLAY_THEME["accent"]
         self.root.configure(bg=background)
-        style.configure(".", font=("Segoe UI", 10), background=background, foreground=foreground)
+        self.root.overrideredirect(True)
+        button_images = (
+            _rounded_style_image(
+                self.root,
+                OVERLAY_THEME["card"],
+                (160, 44),
+                12,
+                background=background,
+            ),
+            _rounded_style_image(
+                self.root,
+                OVERLAY_THEME["border"],
+                (160, 44),
+                12,
+                background=background,
+            ),
+            _rounded_style_image(
+                self.root,
+                "#35484d",
+                (160, 44),
+                12,
+                background=background,
+            ),
+            _rounded_style_image(
+                self.root,
+                OVERLAY_THEME["card"],
+                (160, 44),
+                12,
+                outline=accent,
+                background=background,
+            ),
+        )
+        header_button_images = (
+            _rounded_style_image(
+                self.root,
+                OVERLAY_THEME["card"],
+                (44, 36),
+                12,
+                background=header_color,
+            ),
+            _rounded_style_image(
+                self.root,
+                OVERLAY_THEME["border"],
+                (44, 36),
+                12,
+                background=header_color,
+            ),
+            _rounded_style_image(
+                self.root,
+                "#35484d",
+                (44, 36),
+                12,
+                background=header_color,
+            ),
+            _rounded_style_image(
+                self.root,
+                OVERLAY_THEME["card"],
+                (44, 36),
+                12,
+                outline=accent,
+                background=header_color,
+            ),
+        )
+        accent_button_images = (
+            _rounded_style_image(
+                self.root,
+                accent,
+                (180, 44),
+                12,
+                background=panel,
+            ),
+            _rounded_style_image(
+                self.root,
+                "#8dd4ff",
+                (180, 44),
+                12,
+                background=panel,
+            ),
+            _rounded_style_image(
+                self.root,
+                "#3b99cf",
+                (180, 44),
+                12,
+                background=panel,
+            ),
+            _rounded_style_image(
+                self.root,
+                accent,
+                (180, 44),
+                12,
+                outline="#d9f1ff",
+                background=panel,
+            ),
+        )
+        self._style_images = (
+            *button_images,
+            *header_button_images,
+            *accent_button_images,
+        )
+        style.element_create(
+            "RoundedButton.border",
+            "image",
+            button_images[0],
+            ("pressed", button_images[2]),
+            ("active", button_images[1]),
+            ("focus", button_images[3]),
+            border=12,
+            sticky="nsew",
+        )
+        style.element_create(
+            "RoundedAccentButton.border",
+            "image",
+            accent_button_images[0],
+            ("pressed", accent_button_images[2]),
+            ("active", accent_button_images[1]),
+            ("focus", accent_button_images[3]),
+            border=12,
+            sticky="nsew",
+        )
+        style.element_create(
+            "RoundedHeaderButton.border",
+            "image",
+            header_button_images[0],
+            ("pressed", header_button_images[2]),
+            ("active", header_button_images[1]),
+            ("focus", header_button_images[3]),
+            border=10,
+            sticky="nsew",
+        )
+        button_children = style.layout("TButton")[0][1]["children"]
+        button_content = button_children[0][1]["children"]
+        style.layout(
+            "TButton",
+            [("RoundedButton.border", {"sticky": "nsew", "children": button_content})],
+        )
+        style.layout(
+            "Accent.TButton",
+            [
+                (
+                    "RoundedAccentButton.border",
+                    {"sticky": "nsew", "children": button_content},
+                )
+            ],
+        )
+        style.layout(
+            "Header.TButton",
+            [
+                (
+                    "RoundedHeaderButton.border",
+                    {"sticky": "nsew", "children": button_content},
+                )
+            ],
+        )
+        style.configure(
+            ".",
+            font=("Segoe UI", 10),
+            background=background,
+            foreground=foreground,
+        )
         style.configure("TFrame", background=background)
-        style.configure("Header.TFrame", background="#151b25")
-        style.configure("Card.TFrame", background=card)
+        style.configure("Header.TFrame", background=header_color)
+        style.configure("PanelContent.TFrame", background=panel)
+        style.configure("HeroContent.TFrame", background=card)
         style.configure("TLabel", background=background, foreground=foreground)
-        style.configure("Muted.TLabel", background=background, foreground=muted)
+        style.configure("HeroMuted.TLabel", background=card, foreground=muted)
         style.configure("Hero.TLabel", background=card, foreground=foreground)
+        style.configure("Settings.TLabel", background=header_color, foreground=foreground)
+        style.configure("SettingsMuted.TLabel", background=header_color, foreground=muted)
         style.configure(
-            "Title.TLabel",
-            background="#151b25",
+            "Section.TLabel",
+            background=panel,
             foreground=foreground,
-            font=("Segoe UI", 20, "bold"),
-        )
-        style.configure("HeaderMuted.TLabel", background="#151b25", foreground=muted)
-        style.configure("TEntry", fieldbackground="#202836", foreground=foreground)
-        style.configure("TButton", background="#263243", foreground=foreground, padding=(11, 7), borderwidth=0)
-        style.map("TButton", background=[("active", "#35465d")])
-        style.configure("Accent.TButton", background="#1c806a", foreground="#ffffff")
-        style.map("Accent.TButton", background=[("active", "#249b7e")])
-        style.configure(
-            "Treeview",
-            background=card,
-            fieldbackground=card,
-            foreground=foreground,
-            rowheight=54,
-            borderwidth=0,
-            font=("Segoe UI", 9),
-        )
-        style.map(
-            "Treeview",
-            background=[("selected", "#274e51")],
-            foreground=[("selected", "#ffffff")],
-        )
-        style.configure(
-            "Treeview.Heading",
-            background="#222b38",
-            foreground=muted,
-            relief="flat",
             font=("Segoe UI", 9, "bold"),
         )
-        style.configure("Horizontal.TProgressbar", troughcolor="#293241", background=accent)
-
-        header = ttk.Frame(self.root, style="Header.TFrame", padding=(18, 14))
-        header.pack(fill="x")
-        ttk.Label(header, text="TRUECONQUEST", style="Title.TLabel").pack(side="left")
-        ttk.Label(
-            header,
-            text="STEAM ACHIEVEMENT COMPANION",
-            style="HeaderMuted.TLabel",
-        ).pack(side="left", padx=(14, 0), pady=(7, 0))
-        ttk.Button(header, text="⚙ Configurações", command=self.abrir_configuracoes).pack(
-            side="right", padx=(8, 0)
+        style.configure(
+            "TButton",
+            background=card,
+            foreground=foreground,
+            padding=(12, 8),
+            borderwidth=0,
+            focusthickness=0,
         )
-        ttk.Button(
+        style.map(
+            "TButton",
+            background=[
+                ("pressed", OVERLAY_THEME["border"]),
+                ("active", OVERLAY_THEME["border"]),
+            ],
+        )
+        style.configure(
+            "Accent.TButton",
+            background=accent,
+            foreground=background,
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("pressed", accent), ("active", "#a0dce5")],
+            foreground=[("active", background)],
+        )
+        header_panel = RoundedPanel(
+            self.root,
+            fill=header_color,
+            background=background,
+            style="Header.TFrame",
+            padding=10,
+            radius=14,
+            content_background=header_color,
+        )
+        header_panel.pack(fill="x", padx=8, pady=(8, 0))
+        header = tk.Frame(header_panel.content, bg=header_color, padx=2, pady=1)
+        header.pack(fill="x")
+        brand = tk.Canvas(
             header,
-            text="↻ Atualizar",
+            width=24,
+            height=24,
+            bg=header_color,
+            highlightthickness=0,
+            bd=0,
+        )
+        brand.create_oval(2, 2, 22, 22, fill=OVERLAY_THEME["card"], outline="")
+        brand.create_text(
+            12,
+            12,
+            text="S",
+            fill=accent,
+            font=("Segoe UI", 10, "bold"),
+        )
+        brand.pack(side="left", padx=(0, 8))
+        title = tk.Label(
+            header,
+            text="TRUECONQUEST ACHIEVEMENT TRACKER",
+            fg=foreground,
+            bg=header_color,
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        title.pack(side="left", fill="x", expand=True)
+        controls = tk.Frame(header, bg=header_color)
+        controls.pack(side="right")
+        ttk.Button(
+            controls,
+            text="⚙",
+            style="Header.TButton",
+            command=self.abrir_configuracoes,
+            width=3,
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(
+            controls,
+            text="↻",
+            style="Header.TButton",
             command=self.carregar_biblioteca,
-        ).pack(side="right")
+            width=3,
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(
+            controls,
+            text="×",
+            style="Header.TButton",
+            command=self.close,
+            width=3,
+        ).pack(side="left")
+        for widget in (header, brand, title):
+            widget.bind("<ButtonPress-1>", self._start_main_move, add="+")
+            widget.bind("<B1-Motion>", self._move_main, add="+")
 
-        body = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
-        body.pack(fill="both", expand=True, padx=16, pady=14)
-
-        left = ttk.Frame(body, style="Card.TFrame", padding=12)
-        right = ttk.Frame(body, style="Card.TFrame", padding=16)
-        body.add(left, weight=1)
-        body.add(right, weight=3)
+        body = tk.Frame(self.root, bg=background)
+        body.pack(fill="both", expand=True, padx=8, pady=8)
+        body.grid_columnconfigure(1, weight=1)
+        body.grid_rowconfigure(0, weight=1)
+        left_panel = RoundedPanel(
+            body,
+            fill=panel,
+            background=background,
+            style="PanelContent.TFrame",
+            padding=14,
+        )
+        left_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        left_panel.configure(width=320)
+        left_panel.grid_propagate(False)
+        right_panel = RoundedPanel(
+            body,
+            fill=panel,
+            background=background,
+            style="PanelContent.TFrame",
+            padding=14,
+        )
+        left = left_panel.content
+        right = right_panel.content
+        right_panel.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
         ttk.Label(
             left,
             text="SUA BIBLIOTECA",
-            font=("Segoe UI", 11, "bold"),
-            background=card,
-        ).pack(
-            anchor="w", pady=(0, 10)
-        )
+            style="Section.TLabel",
+        ).pack(anchor="w", pady=(1, 8))
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._render_library())
-        search = ttk.Entry(left, textvariable=self.search_var)
-        search.pack(fill="x", ipady=5, pady=(0, 10))
-        library_frame = ttk.Frame(left)
-        library_frame.pack(fill="both", expand=True)
-        self.library_tree = ttk.Treeview(
-            library_frame,
-            columns=("completion", "source"),
-            show="tree headings",
-            selectmode="browse",
+        search_panel = RoundedPanel(
+            left,
+            fill=card,
+            background=panel,
+            style="PanelContent.TFrame",
+            padding=8,
+            radius=12,
         )
-        self.library_tree.heading("#0", text="JOGO")
-        self.library_tree.heading("completion", text="FEITO")
-        self.library_tree.heading("source", text="TIPO")
-        self.library_tree.column("#0", width=185, minwidth=130)
-        self.library_tree.column("completion", width=67, anchor="center")
-        self.library_tree.column("source", width=87, anchor="center")
-        library_scroll = ttk.Scrollbar(
-            library_frame, orient="vertical", command=self.library_tree.yview
+        search_panel.pack(fill="x", pady=(0, 8))
+        search = tk.Entry(
+            search_panel.content,
+            textvariable=self.search_var,
+            bg=card,
+            fg=foreground,
+            insertbackground=foreground,
+            selectbackground=OVERLAY_THEME["border"],
+            selectforeground=foreground,
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=0,
+            font=("Segoe UI", 9),
         )
-        self.library_tree.configure(yscrollcommand=library_scroll.set)
-        self.library_tree.pack(side="left", fill="both", expand=True)
-        library_scroll.pack(side="right", fill="y")
+        search.pack(fill="x")
+        self.library_tree = RoundedList(
+            left,
+            background=panel,
+            card_color=card,
+            selected_color=OVERLAY_THEME["border"],
+            text_color=foreground,
+            muted_color=muted,
+            accent_color=accent,
+            success_color=STEAM_THEME["success"],
+            warning_color=STEAM_THEME["warning"],
+            kind="library",
+        )
+        self.library_tree.pack(fill="both", expand=True)
         self.library_tree.bind("<<TreeviewSelect>>", self._on_game_selected)
 
         self.status_var = tk.StringVar(value="Configure suas chaves para carregar a biblioteca.")
-        ttk.Label(
+        status_panel = RoundedPanel(
             self.root,
+            fill=header_color,
+            background=background,
+            style="Header.TFrame",
+            padding=10,
+            radius=12,
+            content_background=header_color,
+        )
+        status_panel.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
+        status_bar = tk.Frame(status_panel.content, bg=header_color, padx=2, pady=1)
+        status_bar.pack(fill="x")
+        self.status_label = tk.Label(
+            status_bar,
             textvariable=self.status_var,
             anchor="w",
-            background="#151b25",
+            background=header_color,
             foreground=muted,
-            padding=(14, 8),
-        ).pack(side="bottom", fill="x")
+            font=("Segoe UI", 8),
+        )
+        self.status_label.pack(fill="x", padx=(0, 20))
+        resize_grip = tk.Canvas(
+            status_bar,
+            width=16,
+            height=16,
+            bg=header_color,
+            highlightthickness=0,
+            borderwidth=0,
+            cursor="size_nw_se",
+        )
+        for offset in (5, 9, 13):
+            resize_grip.create_line(
+                16 - offset,
+                16,
+                16,
+                16 - offset,
+                fill=muted,
+                width=1,
+            )
+        resize_grip.place(relx=1, rely=1, anchor="se")
+        resize_grip.bind("<ButtonPress-1>", self._start_main_resize)
+        resize_grip.bind("<B1-Motion>", self._resize_main)
 
         self.game_title_var = tk.StringVar(value="Selecione um jogo da biblioteca")
-        hero = ttk.Frame(right, style="Card.TFrame")
-        hero.pack(fill="x", pady=(0, 12))
+        hero_panel = RoundedPanel(
+            right,
+            fill=card,
+            background=panel,
+            style="HeroContent.TFrame",
+            padding=12,
+            radius=14,
+        )
+        hero_panel.pack(fill="x", pady=(0, 8))
+        hero = hero_panel.content
         self.game_art_label = tk.Label(
             hero,
             text="STEAM",
-            bg="#252e3b",
+            bg=card,
             fg=muted,
             width=23,
             height=7,
             font=("Segoe UI", 9, "bold"),
         )
-        self.game_art_label.pack(side="left", padx=(0, 16))
-        hero_info = ttk.Frame(hero, style="Card.TFrame")
+        self.game_art_label.pack(side="left", padx=(0, 12))
+        hero_info = ttk.Frame(hero, style="HeroContent.TFrame")
         hero_info.pack(side="left", fill="both", expand=True, pady=8)
         ttk.Label(
             hero_info,
             text="JOGO SELECIONADO",
-            style="Muted.TLabel",
+            style="HeroMuted.TLabel",
         ).pack(anchor="w")
         ttk.Label(
             hero_info,
             textvariable=self.game_title_var,
             style="Hero.TLabel",
-            font=("Segoe UI", 17, "bold"),
-            wraplength=500,
-        ).pack(anchor="w", pady=(4, 6))
+            font=("Segoe UI", 14, "bold"),
+            wraplength=350,
+        ).pack(anchor="w", pady=(3, 4))
         self.game_summary_var = tk.StringVar(
             value="Os dados são carregados quando você seleciona um jogo."
         )
@@ -727,60 +1903,72 @@ class GuiaConquistasApp:
             hero_info,
             textvariable=self.game_summary_var,
             style="Hero.TLabel",
-        ).pack(anchor="w", pady=(0, 8))
-        self.progress = ttk.Progressbar(
+            wraplength=360,
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", pady=(0, 4))
+        self.progress = GradientProgressbar(
             hero_info,
-            maximum=100,
-            mode="determinate",
-            style="Horizontal.TProgressbar",
+            background=card,
+            track_color=OVERLAY_THEME["border"],
+            muted_color="#43565c",
+            strong_color=accent,
+            height=8,
         )
         self.progress.pack(fill="x", pady=(0, 4))
 
         ttk.Label(
             right,
             text="CONQUISTAS",
-            font=("Segoe UI", 11, "bold"),
-            background=card,
-        ).pack(anchor="w", pady=(2, 8))
-        achievement_frame = ttk.Frame(right)
-        achievement_frame.pack(fill="both", expand=True)
-        self.achievement_tree = ttk.Treeview(
-            achievement_frame,
-            columns=("status",),
-            show="tree headings",
-            selectmode="browse",
+            style="Section.TLabel",
+        ).pack(anchor="w", pady=(1, 6))
+        self.achievement_tree = RoundedList(
+            right,
+            background=panel,
+            card_color=card,
+            selected_color=OVERLAY_THEME["border"],
+            text_color=foreground,
+            muted_color=muted,
+            accent_color=accent,
+            success_color=STEAM_THEME["success"],
+            warning_color=STEAM_THEME["warning"],
+            kind="achievement",
         )
-        self.achievement_tree.heading("#0", text="CONQUISTA")
-        self.achievement_tree.heading("status", text="STATUS")
-        self.achievement_tree.column("#0", width=500, minwidth=180)
-        self.achievement_tree.column("status", width=115, anchor="center")
-        self.achievement_tree.tag_configure("unlocked", foreground="#67e8c1")
-        self.achievement_tree.tag_configure("locked", foreground="#f2bd6d")
-        achievement_scroll = ttk.Scrollbar(
-            achievement_frame,
-            orient="vertical",
-            command=self.achievement_tree.yview,
+        self.achievement_tree.pack(fill="both", expand=True)
+        self.achievement_tree.tag_configure(
+            "unlocked",
+            foreground=STEAM_THEME["success"],
         )
-        self.achievement_tree.configure(yscrollcommand=achievement_scroll.set)
-        self.achievement_tree.pack(side="left", fill="both", expand=True)
-        achievement_scroll.pack(side="right", fill="y")
+        self.achievement_tree.tag_configure(
+            "locked",
+            foreground=STEAM_THEME["warning"],
+        )
         self.achievement_tree.bind("<<TreeviewSelect>>", self._on_achievement_selected)
 
-        self.description_text = scrolledtext.ScrolledText(
+        description_panel = RoundedPanel(
             right,
-            height=4,
+            fill=card,
+            background=panel,
+            style="PanelContent.TFrame",
+            padding=8,
+            radius=12,
+        )
+        description_panel.pack(fill="x", pady=(8, 6))
+        self.description_text = tk.Text(
+            description_panel.content,
+            height=3,
             wrap=tk.WORD,
-            font=("Segoe UI", 9),
-            bg="#151b25",
+            font=("Segoe UI", 8),
+            bg=card,
             fg=foreground,
             insertbackground=foreground,
             relief="flat",
-            padx=10,
-            pady=8,
+            borderwidth=0,
+            padx=4,
+            pady=4,
             state="disabled",
         )
-        self.description_text.pack(fill="x", pady=(8, 8))
-        footer = ttk.Frame(right)
+        self.description_text.pack(fill="x")
+        footer = tk.Frame(right, bg=panel)
         footer.pack(fill="x")
         self.guide_button = ttk.Button(
             footer,
@@ -789,8 +1977,43 @@ class GuiaConquistasApp:
             command=self.ao_pressionar_atalho,
         )
         self.guide_button.pack(side="left")
-        self.hotkey_var = tk.StringVar(value="O overlay também pode ser chamado com F9.")
-        ttk.Label(footer, textvariable=self.hotkey_var).pack(side="left", padx=12)
+        self.hotkey_var = tk.StringVar(value="F9 · Guia de conquistas")
+        tk.Label(
+            footer,
+            textvariable=self.hotkey_var,
+            bg=panel,
+            fg=muted,
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=10)
+
+    def _start_main_move(self, event: tk.Event) -> None:
+        self.main_drag_offset = (
+            event.x_root - self.root.winfo_x(),
+            event.y_root - self.root.winfo_y(),
+        )
+
+    def _move_main(self, event: tk.Event) -> None:
+        if self.main_drag_offset is None:
+            return
+        x = event.x_root - self.main_drag_offset[0]
+        y = event.y_root - self.main_drag_offset[1]
+        self.root.geometry(f"{self.root.winfo_width()}x{self.root.winfo_height()}{x:+d}{y:+d}")
+
+    def _start_main_resize(self, event: tk.Event) -> None:
+        self.main_resize_origin = (
+            event.x_root,
+            event.y_root,
+            self.root.winfo_width(),
+            self.root.winfo_height(),
+        )
+
+    def _resize_main(self, event: tk.Event) -> None:
+        if self.main_resize_origin is None:
+            return
+        start_x, start_y, start_width, start_height = self.main_resize_origin
+        width = max(900, start_width + event.x_root - start_x)
+        height = max(600, start_height + event.y_root - start_y)
+        self.root.geometry(f"{width}x{height}+{self.root.winfo_x()}+{self.root.winfo_y()}")
 
     def _load_saved_settings(self) -> None:
         try:
@@ -819,18 +2042,92 @@ class GuiaConquistasApp:
         self.settings_window = window
         window.title("Configurações — TrueConquest")
         window.resizable(False, False)
+        window.overrideredirect(True)
+        window.configure(bg=OVERLAY_THEME["background"])
         window.transient(self.root)
-        frame = ttk.Frame(window, padding=18)
+        shell = RoundedPanel(
+            window,
+            fill=OVERLAY_THEME["header"],
+            background=OVERLAY_THEME["background"],
+            style="Header.TFrame",
+            padding=10,
+            radius=14,
+            content_background=OVERLAY_THEME["header"],
+        )
+        shell.pack(fill="both", expand=True, padx=8, pady=8)
+        titlebar = tk.Frame(shell.content, bg=OVERLAY_THEME["header"])
+        titlebar.pack(fill="x", pady=(0, 8))
+        brand = tk.Canvas(
+            titlebar,
+            width=24,
+            height=24,
+            bg=OVERLAY_THEME["header"],
+            highlightthickness=0,
+            bd=0,
+        )
+        brand.create_oval(2, 2, 22, 22, fill=OVERLAY_THEME["card"], outline="")
+        brand.create_text(
+            12,
+            12,
+            text="S",
+            fill=OVERLAY_THEME["accent"],
+            font=("Segoe UI", 10, "bold"),
+        )
+        brand.pack(side="left", padx=(0, 8))
+        settings_title = tk.Label(
+            titlebar,
+            text="CONFIGURAÇÕES",
+            bg=OVERLAY_THEME["header"],
+            fg=OVERLAY_THEME["text"],
+            font=("Segoe UI", 9, "bold"),
+        )
+        settings_title.pack(side="left", fill="x", expand=True)
+
+        def close_settings() -> None:
+            if window.winfo_exists():
+                window.grab_release()
+                window.destroy()
+
+        ttk.Button(
+            titlebar,
+            text="×",
+            style="Header.TButton",
+            command=close_settings,
+            width=3,
+        ).pack(side="right")
+
+        drag_offset: list[tuple[int, int] | None] = [None]
+
+        def start_move(event: tk.Event) -> None:
+            drag_offset[0] = (
+                event.x_root - window.winfo_x(),
+                event.y_root - window.winfo_y(),
+            )
+
+        def move_window(event: tk.Event) -> None:
+            if drag_offset[0] is None:
+                return
+            x = event.x_root - drag_offset[0][0]
+            y = event.y_root - drag_offset[0][1]
+            window.geometry(f"+{x}+{y}")
+
+        for widget in (titlebar, brand, settings_title):
+            widget.bind("<ButtonPress-1>", start_move, add="+")
+            widget.bind("<B1-Motion>", move_window, add="+")
+
+        frame = ttk.Frame(shell.content, style="PanelContent.TFrame", padding=8)
         frame.pack(fill="both", expand=True)
         ttk.Label(
             frame,
             text="Conecte suas contas",
+            style="Settings.TLabel",
             font=("Segoe UI", 15, "bold"),
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
         ttk.Label(
             frame,
             text="As chaves ficam criptografadas pelo Windows para sua conta de usuário.",
             wraplength=420,
+            style="SettingsMuted.TLabel",
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 12))
 
         current = self.config
@@ -842,9 +2139,9 @@ class GuiaConquistasApp:
             ("Atalho do overlay", current.atalho if current else "f9", False),
         ]
         self.settings_vars: dict[str, tk.StringVar] = {}
-        self.settings_entries: list[tuple[ttk.Entry, bool]] = []
+        self.settings_entries: list[tuple[tk.Entry, bool]] = []
         for index, (label, value, secret) in enumerate(fields, start=2):
-            ttk.Label(frame, text=label).grid(
+            ttk.Label(frame, text=label, style="Settings.TLabel").grid(
                 row=index,
                 column=0,
                 sticky="w",
@@ -853,13 +2150,31 @@ class GuiaConquistasApp:
             )
             variable = tk.StringVar(value=value)
             self.settings_vars[label] = variable
-            entry = ttk.Entry(
+            field_panel = RoundedPanel(
                 frame,
+                fill=OVERLAY_THEME["card"],
+                background=OVERLAY_THEME["header"],
+                style="HeroContent.TFrame",
+                padding=6,
+                radius=10,
+            )
+            field_panel.grid(row=index, column=1, sticky="ew", pady=4)
+            entry = tk.Entry(
+                field_panel.content,
                 textvariable=variable,
                 width=43,
                 show="*" if secret else "",
+                bg=OVERLAY_THEME["card"],
+                fg=OVERLAY_THEME["text"],
+                insertbackground=OVERLAY_THEME["text"],
+                selectbackground=OVERLAY_THEME["border"],
+                selectforeground=OVERLAY_THEME["text"],
+                relief="flat",
+                borderwidth=0,
+                highlightthickness=0,
+                font=("Segoe UI", 9),
             )
-            entry.grid(row=index, column=1, sticky="ew", pady=5)
+            entry.pack(fill="x")
             self.settings_entries.append((entry, secret))
 
         show_secrets = tk.BooleanVar(value=False)
@@ -869,21 +2184,44 @@ class GuiaConquistasApp:
                 if secret:
                     entry.configure(show="" if show_secrets.get() else "*")
 
-        ttk.Checkbutton(
+        RoundedCheckbutton(
             frame,
             text="Mostrar chaves",
             variable=show_secrets,
             command=toggle_secrets,
+            background=OVERLAY_THEME["header"],
+            foreground=OVERLAY_THEME["text"],
+            accent=OVERLAY_THEME["accent"],
         ).grid(row=7, column=1, sticky="w", pady=(2, 10))
-        actions = ttk.Frame(frame)
+        actions = ttk.Frame(frame, style="PanelContent.TFrame")
         actions.grid(row=8, column=0, columnspan=2, sticky="e")
-        ttk.Button(actions, text="Cancelar", command=window.destroy).pack(
+        ttk.Button(
+            actions,
+            text="Cancelar",
+            style="Header.TButton",
+            command=close_settings,
+        ).pack(
             side="right", padx=(8, 0)
         )
-        ttk.Button(actions, text="Salvar e carregar", command=self._save_settings).pack(
+        ttk.Button(
+            actions,
+            text="Salvar e carregar",
+            style="Accent.TButton",
+            command=self._save_settings,
+        ).pack(
             side="right"
         )
         frame.columnconfigure(1, weight=1)
+        window.update_idletasks()
+        x = self.root.winfo_x() + max(
+            0,
+            (self.root.winfo_width() - window.winfo_reqwidth()) // 2,
+        )
+        y = self.root.winfo_y() + max(
+            0,
+            (self.root.winfo_height() - window.winfo_reqheight()) // 2,
+        )
+        window.geometry(f"+{x}+{y}")
         window.grab_set()
 
     def _save_settings(self) -> None:
@@ -899,6 +2237,9 @@ class GuiaConquistasApp:
                 values["Atalho do overlay"].get(),
                 self.config.overlay_x if self.config else 40,
                 self.config.overlay_y if self.config else 40,
+                self.config.overlay_width if self.config else 400,
+                self.config.overlay_height if self.config else 460,
+                self.config.overlay_opacity if self.config else 90,
             )
             salvar_config(config)
         except (ValueError, OSError) as error:
@@ -1000,12 +2341,20 @@ class GuiaConquistasApp:
                 app_id, game_image_bytes, achievement_image_bytes = payload
                 self.artwork_loading.discard(app_id)
                 game_image = (
-                    self._photo_from_bytes(game_image_bytes, (180, 102))
+                    self._photo_from_bytes(
+                        game_image_bytes,
+                        (180, 102),
+                        corner_radius=10,
+                    )
                     if game_image_bytes
                     else None
                 )
                 achievement_images = [
-                    self._photo_from_bytes(image_bytes, (34, 34))
+                    self._photo_from_bytes(
+                        image_bytes,
+                        (44, 44),
+                        corner_radius=8,
+                    )
                     if image_bytes
                     else None
                     for image_bytes in achievement_image_bytes
@@ -1017,29 +2366,49 @@ class GuiaConquistasApp:
                 app_id, image_bytes = payload
                 self.library_art_loading.discard(app_id)
                 if image_bytes:
-                    photo = self._photo_from_bytes(image_bytes, (38, 38))
+                    photo = self._photo_from_bytes(
+                        image_bytes,
+                        (38, 38),
+                        corner_radius=7,
+                    )
                     self.library_photo_refs[app_id] = photo
                     if self.library_tree.exists(str(app_id)):
                         self.library_tree.item(str(app_id), image=photo)
             elif kind == "guide":
-                self._mostrar_overlay(payload)
-                self.status_var.set("Guia pronto.")
+                app_id, ai_text = payload
+                self._stop_overlay_animation()
+                game_data = self.game_data_cache.get(app_id)
+                if game_data is not None and self.selected_app_id == app_id:
+                    self._show_overlay_panel(game_data, ai_text=ai_text)
+                    self.status_var.set("Guia pronto.")
             elif kind == "status":
                 self.status_var.set(payload)
             elif kind == "error":
                 self.status_var.set(payload)
+                if payload.startswith("guide:"):
+                    self._stop_overlay_animation()
+                    app_id = self.guiding_app_id
+                    game_data = self.game_data_cache.get(app_id or -1)
+                    if game_data is not None and self.selected_app_id == app_id:
+                        self._show_overlay_panel(
+                            game_data,
+                            ai_text=payload.partition(":")[2].strip(),
+                            error=True,
+                        )
                 if payload.startswith("game:"):
                     game = self.games_by_id.get(self.selected_app_id or -1, {})
                     self.game_title_var.set(game.get("name", "Jogo selecionado"))
                     self.game_summary_var.set(
                         "Falha ao carregar. Veja o detalhe do erro nesta janela."
                     )
-                    self.progress.configure(value=0)
+                    self.progress.set(0)
                     self._clear_achievements()
                     self._set_description(payload.partition(":")[2].strip())
                 messagebox.showerror("TrueConquest", payload, parent=self.root)
             elif kind == "job_done":
                 self.busy = False
+                if payload == "guide":
+                    self.guiding_app_id = None
                 if self.pending_app_id is not None:
                     app_id = self.pending_app_id
                     self.pending_app_id = None
@@ -1050,8 +2419,7 @@ class GuiaConquistasApp:
     def _render_library(self) -> None:
         selected = self.selected_app_id
         query = self.search_var.get().casefold().strip()
-        for item in self.library_tree.get_children():
-            self.library_tree.delete(item)
+        self.library_tree.delete(*self.library_tree.get_children())
         for game in self.games:
             if query and query not in game["name"].casefold():
                 continue
@@ -1067,6 +2435,7 @@ class GuiaConquistasApp:
                     photo = self._photo_from_bytes(
                         Path(game["image_path"]).read_bytes(),
                         (38, 38),
+                        corner_radius=7,
                     )
                 except (OSError, UnidentifiedImageError):
                     photo = None
@@ -1123,6 +2492,7 @@ class GuiaConquistasApp:
     def _photo_from_bytes(
         image_bytes: bytes,
         size: tuple[int, int],
+        corner_radius: int = 0,
     ) -> ImageTk.PhotoImage:
         with Image.open(BytesIO(image_bytes)) as image:
             fitted = ImageOps.fit(
@@ -1130,6 +2500,14 @@ class GuiaConquistasApp:
                 size,
                 method=Image.Resampling.LANCZOS,
             )
+            if corner_radius:
+                mask = Image.new("L", size, 0)
+                ImageDraw.Draw(mask).rounded_rectangle(
+                    (0, 0, size[0] - 1, size[1] - 1),
+                    radius=min(corner_radius, min(size) // 2),
+                    fill=255,
+                )
+                fitted.putalpha(mask)
             return ImageTk.PhotoImage(fitted)
 
     def _start_artwork_download(self, app_id: int, data: dict[str, Any]) -> None:
@@ -1177,7 +2555,7 @@ class GuiaConquistasApp:
             game = self.games_by_id.get(app_id, {})
             self.game_title_var.set(game.get("name", f"App {app_id}"))
             self.game_summary_var.set("Carregando conquistas e progresso...")
-            self.progress.configure(value=0)
+            self.progress.set(0)
             self._clear_achievements()
             self._load_selected_game(app_id)
 
@@ -1212,8 +2590,7 @@ class GuiaConquistasApp:
         )
 
     def _clear_achievements(self) -> None:
-        for item in self.achievement_tree.get_children():
-            self.achievement_tree.delete(item)
+        self.achievement_tree.delete(*self.achievement_tree.get_children())
         self._set_description("")
 
     def _render_game(self, data: dict[str, Any]) -> None:
@@ -1225,13 +2602,13 @@ class GuiaConquistasApp:
             f"{data['unlocked']} de {data['total']} conquistas desbloqueadas "
             f"({data['completion']:.1f}%) · {hours:.1f} h jogadas · {source}"
         )
-        self.progress.configure(value=data["completion"])
+        self.progress.set(data["completion"])
         image = self.artwork_cache.get(self.selected_app_id or -1, (None, []))[0]
         self.game_art_photo = image
         if image is None:
-            self.game_art_label.configure(text="STEAM", image="")
+            self.game_art_label.configure(text="STEAM", image="", width=23, height=7)
         else:
-            self.game_art_label.configure(text="", image=image)
+            self.game_art_label.configure(text="", image=image, width=0, height=0)
         self._clear_achievements()
         icon_images = self.artwork_cache.get(self.selected_app_id or -1, (None, []))[1]
         for index, achievement in enumerate(data["achievements"]):
@@ -1250,6 +2627,7 @@ class GuiaConquistasApp:
                 iid=str(index),
                 **item_options,
             )
+        self._show_overlay_panel(data)
 
     def _on_achievement_selected(self, event: tk.Event) -> None:
         selection = event.widget.selection()
@@ -1297,9 +2675,19 @@ class GuiaConquistasApp:
             )
             return
         self.status_var.set("Capturando a tela e pedindo recomendações à IA...")
+        self.guiding_app_id = self.selected_app_id
+        self._show_overlay_panel(game_data, thinking=True, force_visible=True)
+        self._start_overlay_animation()
         try:
             screenshot = self._capture_game_screen()
         except Exception as error:
+            self.guiding_app_id = None
+            self._stop_overlay_animation()
+            self._show_overlay_panel(
+                game_data,
+                ai_text=f"Não foi possível capturar a tela: {error}",
+                error=True,
+            )
             self.status_var.set(f"Não foi possível capturar a tela: {error}")
             messagebox.showerror(
                 "TrueConquest",
@@ -1307,13 +2695,17 @@ class GuiaConquistasApp:
                 parent=self.root,
             )
             return
+        app_id = self.selected_app_id
         self._start_job(
             "guide",
-            lambda: consultar_ia(
-                game_data["name"],
-                remaining,
-                screenshot,
-                config,
+            lambda: (
+                app_id,
+                consultar_ia(
+                    game_data["name"],
+                    remaining,
+                    screenshot,
+                    config,
+                ),
             ),
         )
 
@@ -1334,54 +2726,640 @@ class GuiaConquistasApp:
                 window.deiconify()
                 window.lift()
 
-    def _mostrar_overlay(self, texto_guia: str) -> None:
+    def _create_overlay(self) -> None:
         window = self.overlay_window
-        if window is None or not window.winfo_exists():
-            window = tk.Toplevel(self.root)
-            self.overlay_window = window
-            x = self.config.overlay_x if self.config else 40
-            y = self.config.overlay_y if self.config else 40
-            x_offset = f"+{x}" if x >= 0 else str(x)
-            y_offset = f"+{y}" if y >= 0 else str(y)
-            window.geometry(f"530x470{x_offset}{y_offset}")
-            window.attributes("-topmost", True)
-            window.attributes("-alpha", 0.88)
-            window.configure(bg="#1e1e1e")
-            window.title("TrueConquest — arraste a barra para mover · F9 atualiza")
-            window.protocol("WM_DELETE_WINDOW", self._hide_overlay)
-            window.bind("<Configure>", self._schedule_overlay_position_save, add="+")
-            title = tk.Label(
-                window,
-                text="Próximos passos · arraste pela barra de título para mover",
-                fg="#00ffcc",
-                bg="#1e1e1e",
-                font=("Segoe UI", 11, "bold"),
-            )
-            title.pack(pady=8)
-            self.overlay_text = scrolledtext.ScrolledText(
-                window,
-                wrap=tk.WORD,
-                bg="#2d2d2d",
-                fg="#ffffff",
-                font=("Segoe UI", 10),
-                padx=10,
-                pady=10,
-            )
-            self.overlay_text.pack(expand=True, fill="both", padx=10, pady=(0, 10))
+        if window is not None and window.winfo_exists():
+            return
 
-        if self.overlay_text is None:
+        window = tk.Toplevel(self.root)
+        self.overlay_window = window
+        x = self.config.overlay_x if self.config else 40
+        y = self.config.overlay_y if self.config else 40
+        width = self.config.overlay_width if self.config else 400
+        height = self.config.overlay_height if self.config else 460
+        opacity = self.config.overlay_opacity if self.config else 90
+        x_offset = f"+{x}" if x >= 0 else str(x)
+        y_offset = f"+{y}" if y >= 0 else str(y)
+        window.geometry(f"{width}x{height}{x_offset}{y_offset}")
+        window.overrideredirect(True)
+        window.attributes("-topmost", True)
+        window.attributes("-alpha", opacity / 100)
+        window.configure(bg=OVERLAY_THEME["background"])
+        window.protocol("WM_DELETE_WINDOW", self._hide_overlay)
+        window.bind("<Configure>", self._schedule_overlay_position_save, add="+")
+        window.bind("<Escape>", lambda _event: self._hide_overlay())
+
+        border_canvas = tk.Canvas(
+            window,
+            bg=OVERLAY_THEME["background"],
+            bd=0,
+            highlightthickness=0,
+        )
+        border_canvas.pack(fill="both", expand=True)
+        panel = tk.Frame(border_canvas, bg=OVERLAY_THEME["background"])
+        self.overlay_border_canvas = border_canvas
+        self.overlay_panel_window_id = border_canvas.create_window(
+            4,
+            4,
+            anchor="nw",
+            window=panel,
+            width=max(1, width - 8),
+            height=max(1, height - 8),
+        )
+        border_canvas.bind("<Configure>", self._resize_overlay_panel)
+
+        header = tk.Frame(panel, bg=OVERLAY_THEME["header"], padx=10, pady=7)
+        self.overlay_header = header
+        header.pack(fill="x")
+        brand = tk.Canvas(
+            header,
+            width=24,
+            height=24,
+            bg=OVERLAY_THEME["header"],
+            highlightthickness=0,
+            bd=0,
+        )
+        brand.create_oval(2, 2, 22, 22, fill=STEAM_THEME["accent_dark"], outline="")
+        brand.create_text(
+            12,
+            12,
+            text="S",
+            fill=OVERLAY_THEME["accent"],
+            font=("Segoe UI", 10, "bold"),
+        )
+        brand.pack(side="left", padx=(0, 8))
+        title = tk.Label(
+            header,
+            text="STEAM ACHIEVEMENT TRACKER",
+            fg=OVERLAY_THEME["text"],
+            bg=OVERLAY_THEME["header"],
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        title.pack(side="left", fill="x", expand=True)
+        controls = tk.Frame(header, bg=OVERLAY_THEME["header"])
+        controls.pack(side="right")
+        button_options = {
+            "fg": OVERLAY_THEME["muted"],
+            "bg": OVERLAY_THEME["header"],
+            "activebackground": STEAM_THEME["accent_dark"],
+            "activeforeground": OVERLAY_THEME["text"],
+            "relief": "flat",
+            "borderwidth": 0,
+            "font": ("Segoe UI Symbol", 11),
+            "padx": 7,
+            "pady": 0,
+            "cursor": "hand2",
+        }
+        tk.Button(
+            controls,
+            text="⚙",
+            command=self._toggle_overlay_settings,
+            **button_options,
+        ).pack(side="left")
+        tk.Button(
+            controls,
+            text="×",
+            command=self._hide_overlay,
+            **button_options,
+        ).pack(side="left")
+        for widget in (header, brand, title):
+            widget.bind("<ButtonPress-1>", self._start_overlay_move)
+            widget.bind("<B1-Motion>", self._move_overlay)
+
+        self.overlay_settings_frame = tk.Frame(
+            panel,
+            bg=OVERLAY_THEME["card"],
+            padx=10,
+            pady=6,
+        )
+        tk.Label(
+            self.overlay_settings_frame,
+            text="TRANSPARÊNCIA",
+            fg=OVERLAY_THEME["muted"],
+            bg=OVERLAY_THEME["card"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+        self.overlay_opacity_scale = tk.Scale(
+            self.overlay_settings_frame,
+            from_=40,
+            to=100,
+            resolution=5,
+            orient="horizontal",
+            showvalue=False,
+            length=170,
+            sliderlength=14,
+            width=9,
+            bd=0,
+            highlightthickness=0,
+            bg=OVERLAY_THEME["card"],
+            fg=OVERLAY_THEME["text"],
+            troughcolor=OVERLAY_THEME["border"],
+            activebackground=OVERLAY_THEME["accent"],
+            command=self._on_overlay_opacity_changed,
+        )
+        self.overlay_opacity_scale.pack(side="left", fill="x", expand=True, padx=8)
+        self.overlay_opacity_scale.set(opacity)
+        self.overlay_opacity_scale.bind(
+            "<ButtonRelease-1>",
+            self._save_overlay_opacity,
+        )
+        self.overlay_opacity_scale.bind(
+            "<KeyRelease>",
+            self._save_overlay_opacity,
+        )
+        self.overlay_opacity_label = tk.Label(
+            self.overlay_settings_frame,
+            text=f"{opacity}%",
+            fg=OVERLAY_THEME["text"],
+            bg=OVERLAY_THEME["card"],
+            width=4,
+            anchor="e",
+            font=("Segoe UI", 8),
+        )
+        self.overlay_opacity_label.pack(side="right")
+
+        self.overlay_game_label = tk.Label(
+            panel,
+            text="Selecione um jogo",
+            fg=OVERLAY_THEME["text"],
+            bg=OVERLAY_THEME["background"],
+            anchor="w",
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=6,
+        )
+        self.overlay_game_label.pack(fill="x")
+        self.overlay_progress = GradientProgressbar(
+            panel,
+            background=OVERLAY_THEME["background"],
+            track_color=OVERLAY_THEME["border"],
+            muted_color="#43565c",
+            strong_color=OVERLAY_THEME["accent"],
+            height=8,
+        )
+        self.overlay_progress.pack(fill="x", padx=10, pady=(0, 6))
+        self.overlay_status_label = tk.Label(
+            panel,
+            text="",
+            fg=OVERLAY_THEME["muted"],
+            bg=OVERLAY_THEME["background"],
+            anchor="w",
+            justify="left",
+            wraplength=max(240, width - 24),
+            padx=10,
+            font=("Segoe UI", 8),
+        )
+        self.overlay_status_label.pack(fill="x", pady=(0, 5))
+        self.overlay_section_label = tk.Label(
+            panel,
+            text="CONQUISTAS PENDENTES",
+            fg=OVERLAY_THEME["text"],
+            bg=OVERLAY_THEME["header"],
+            anchor="w",
+            font=("Segoe UI", 8, "bold"),
+            padx=10,
+            pady=7,
+        )
+        self.overlay_section_label.pack(fill="x", padx=6)
+        self.overlay_rows_frame = tk.Frame(panel, bg=OVERLAY_THEME["background"])
+        self.overlay_rows_frame.pack(fill="x", padx=6, pady=(5, 2))
+        tk.Label(
+            panel,
+            text="ANÁLISE E PASSOS DA IA",
+            fg=OVERLAY_THEME["muted"],
+            bg=OVERLAY_THEME["background"],
+            anchor="w",
+            font=("Segoe UI", 8, "bold"),
+            padx=10,
+            pady=5,
+        ).pack(fill="x")
+        self.overlay_text = scrolledtext.ScrolledText(
+            panel,
+            wrap=tk.WORD,
+            bg=OVERLAY_THEME["card"],
+            fg=OVERLAY_THEME["text"],
+            insertbackground=OVERLAY_THEME["text"],
+            font=("Segoe UI", 8),
+            padx=9,
+            pady=7,
+            height=4,
+            relief="flat",
+            borderwidth=0,
+        )
+        self.overlay_text.pack(expand=True, fill="both", padx=8, pady=(0, 4))
+        footer = tk.Frame(panel, bg=OVERLAY_THEME["header"], padx=9, pady=3)
+        footer.pack(side="bottom", fill="x")
+        tk.Label(
+            footer,
+            text=f"PRESSIONE {self.config.atalho.upper() if self.config else 'F9'} PARA ATUALIZAR",
+            fg=OVERLAY_THEME["muted"],
+            bg=OVERLAY_THEME["header"],
+            font=("Segoe UI", 7),
+        ).pack(side="left")
+        resize_grip = tk.Canvas(
+            footer,
+            width=18,
+            height=16,
+            bg=OVERLAY_THEME["header"],
+            highlightthickness=0,
+            cursor="size_nw_se",
+        )
+        resize_grip.pack(side="right")
+        for offset in (0, 4, 8):
+            resize_grip.create_line(
+                16 - offset,
+                8,
+                16,
+                8 + offset,
+                fill=OVERLAY_THEME["muted"],
+                width=1,
+            )
+        resize_grip.bind("<ButtonPress-1>", self._start_overlay_resize)
+        resize_grip.bind("<B1-Motion>", self._resize_overlay)
+        resize_grip.bind("<ButtonRelease-1>", self._finish_overlay_resize)
+        self.overlay_settings_visible = False
+
+    def _show_overlay_panel(
+        self,
+        data: dict[str, Any],
+        ai_text: str | None = None,
+        thinking: bool = False,
+        error: bool = False,
+        force_visible: bool = False,
+    ) -> None:
+        app_id = self.selected_app_id
+        if app_id != self.overlay_game_id:
+            self._stop_overlay_animation()
+            self.overlay_game_id = app_id
+            self.overlay_ai_text = ""
+            self.overlay_recommendations = []
+            self.overlay_hidden = False
+        if ai_text is not None:
+            self.overlay_ai_text = ai_text
+            self.overlay_recommendations = _rank_ai_recommendations(
+                ai_text,
+                data["achievements"],
+            )
+        if force_visible:
+            self.overlay_hidden = False
+
+        self._create_overlay()
+        if (
+            self.overlay_window is None
+            or self.overlay_game_label is None
+            or self.overlay_progress is None
+            or self.overlay_status_label is None
+            or self.overlay_section_label is None
+            or self.overlay_rows_frame is None
+            or self.overlay_text is None
+        ):
             raise RuntimeError("Não foi possível criar o conteúdo do overlay.")
+
+        self.overlay_game_label.configure(
+            text=(
+                f"GAME: {data['name']}  ·  "
+                f"{data['unlocked']}/{data['total']} conquistas "
+                f"({data['completion']:.0f}%)"
+            )
+        )
+        self.overlay_progress.set(data["completion"])
+        if thinking:
+            status = "ANALISANDO A TELA COM GEMINI..."
+        elif error:
+            status = "A análise falhou; as conquistas pendentes continuam visíveis."
+        elif self.overlay_ai_text:
+            status = "Sugestões ordenadas pela IA · F9 para atualizar"
+        else:
+            status = (
+                "A Steam não fornece progresso parcial por conquista. "
+                "Pressione F9 para a IA priorizar pela tela."
+            )
+        self.overlay_status_label.configure(
+            text=status,
+            wraplength=max(200, self.overlay_window.winfo_width() - 24),
+            fg=OVERLAY_THEME["accent"] if thinking else OVERLAY_THEME["muted"],
+        )
+
+        pending = [
+            achievement
+            for achievement in data["achievements"]
+            if not achievement["unlocked"]
+        ]
+        recommendations = self.overlay_recommendations
+        display_achievements = recommendations or pending[:3]
+        self.overlay_section_label.configure(
+            text=(
+                "RECOMENDADAS PARA AGORA"
+                if recommendations
+                else "CONQUISTAS PENDENTES"
+            )
+        )
+        self._render_overlay_rows(data, display_achievements, recommendations)
+
         self.overlay_text.configure(state="normal")
         self.overlay_text.delete("1.0", tk.END)
-        self.overlay_text.insert(tk.INSERT, texto_guia)
+        text = self.overlay_ai_text or (
+            "As conquistas pendentes aparecem acima. Pressione F9 para enviar "
+            "uma captura do jogo à IA e receber sugestões ordenadas."
+        )
+        self.overlay_text.insert("1.0", text)
         self.overlay_text.configure(state="disabled")
-        window.attributes("-topmost", True)
-        window.deiconify()
-        window.lift()
+        self.overlay_window.attributes("-topmost", True)
+        if not self.overlay_hidden:
+            self.overlay_window.deiconify()
+            self.overlay_window.lift()
+
+    def _render_overlay_rows(
+        self,
+        data: dict[str, Any],
+        achievements: list[dict[str, Any]],
+        recommendations: list[dict[str, Any]],
+    ) -> None:
+        if self.overlay_rows_frame is None or self.overlay_window is None:
+            return
+        for child in self.overlay_rows_frame.winfo_children():
+            child.destroy()
+        self.overlay_image_refs.clear()
+
+        app_id = self.selected_app_id or -1
+        icon_images = self.artwork_cache.get(app_id, (None, []))[1]
+        image_by_id = {
+            achievement["id"]: icon_images[index]
+            for index, achievement in enumerate(data["achievements"])
+            if index < len(icon_images) and icon_images[index] is not None
+        }
+        recommendation_ids = {achievement["id"] for achievement in recommendations}
+
+        for index, achievement in enumerate(achievements[:3], start=1):
+            card_panel = RoundedPanel(
+                self.overlay_rows_frame,
+                fill=OVERLAY_THEME["card"],
+                background=OVERLAY_THEME["background"],
+                style="PanelContent.TFrame",
+                padding=10,
+                radius=10,
+                content_background=OVERLAY_THEME["card"],
+            )
+            card_panel.pack(fill="x", pady=(0, 4))
+            card = card_panel.content
+            icon = image_by_id.get(achievement["id"])
+            icon_label = tk.Label(
+                card,
+                text="" if icon is not None else "STEAM",
+                image=icon if icon is not None else "",
+                fg=OVERLAY_THEME["muted"],
+                bg=OVERLAY_THEME["card"],
+                width=0 if icon is not None else 7,
+                height=0 if icon is not None else 3,
+                font=("Segoe UI", 7, "bold"),
+            )
+            icon_label.pack(side="left", padx=(0, 10))
+            if icon is not None:
+                self.overlay_image_refs.append(icon)
+            details = tk.Frame(card, bg=OVERLAY_THEME["card"])
+            details.pack(side="left", fill="both", expand=True)
+            badge = (
+                f"RECOMENDAÇÃO {index}"
+                if achievement["id"] in recommendation_ids
+                else "PENDENTE"
+            )
+            tk.Label(
+                details,
+                text=badge,
+                fg=(
+                    OVERLAY_THEME["accent"]
+                    if badge.startswith("RECOMENDAÇÃO")
+                    else OVERLAY_THEME["muted"]
+                ),
+                bg=OVERLAY_THEME["card"],
+                anchor="w",
+                font=("Segoe UI", 7, "bold"),
+            ).pack(fill="x")
+            tk.Label(
+                details,
+                text=achievement["name"],
+                fg=OVERLAY_THEME["text"],
+                bg=OVERLAY_THEME["card"],
+                anchor="w",
+                justify="left",
+                wraplength=max(180, self.overlay_window.winfo_width() - 120),
+                font=("Segoe UI", 9, "bold"),
+            ).pack(fill="x")
+            tk.Label(
+                details,
+                text=achievement["description"],
+                fg=OVERLAY_THEME["muted"],
+                bg=OVERLAY_THEME["card"],
+                anchor="w",
+                justify="left",
+                wraplength=max(180, self.overlay_window.winfo_width() - 120),
+                font=("Segoe UI", 8),
+            ).pack(fill="x")
 
     def _hide_overlay(self) -> None:
         if self.overlay_window is not None and self.overlay_window.winfo_exists():
+            self.overlay_hidden = True
+            self._stop_overlay_animation()
             self.overlay_window.withdraw()
+
+    def _toggle_overlay_settings(self) -> None:
+        if self.overlay_settings_frame is None or self.overlay_header is None:
+            return
+        if self.overlay_settings_visible:
+            self.overlay_settings_frame.pack_forget()
+            self.overlay_settings_visible = False
+            return
+        self.overlay_settings_frame.pack(fill="x", after=self.overlay_header)
+        self.overlay_settings_visible = True
+        if self.overlay_opacity_scale is not None and self.config is not None:
+            self.overlay_opacity_scale.set(self.config.overlay_opacity)
+
+    def _on_overlay_opacity_changed(self, value: str) -> None:
+        opacity = max(40, min(100, int(round(float(value)))))
+        if self.overlay_opacity_label is not None:
+            self.overlay_opacity_label.configure(text=f"{opacity}%")
+        if self.overlay_window is not None and self.overlay_window.winfo_exists():
+            self.overlay_window.attributes("-alpha", opacity / 100)
+
+    def _save_overlay_opacity(self, event: tk.Event | None = None) -> None:
+        if self.config is None or self.overlay_opacity_scale is None:
+            return
+        opacity = int(round(self.overlay_opacity_scale.get()))
+        if opacity == self.config.overlay_opacity:
+            return
+        updated_config = replace(self.config, overlay_opacity=opacity)
+        try:
+            salvar_config(updated_config)
+        except OSError as error:
+            messagebox.showerror(
+                "Transparência do overlay",
+                f"Não foi possível salvar a transparência:\n{error}",
+                parent=self.overlay_window or self.root,
+            )
+            return
+        self.config = updated_config
+
+    def _start_overlay_move(self, event: tk.Event) -> None:
+        window = self.overlay_window
+        if window is None or not window.winfo_exists():
+            return
+        self.overlay_drag_offset = (
+            event.x_root - window.winfo_x(),
+            event.y_root - window.winfo_y(),
+        )
+
+    def _move_overlay(self, event: tk.Event) -> None:
+        window = self.overlay_window
+        if (
+            window is None
+            or not window.winfo_exists()
+            or self.overlay_drag_offset is None
+        ):
+            return
+        x = event.x_root - self.overlay_drag_offset[0]
+        y = event.y_root - self.overlay_drag_offset[1]
+        window.geometry(
+            f"{window.winfo_width()}x{window.winfo_height()}{x:+d}{y:+d}"
+        )
+
+    def _start_overlay_resize(self, event: tk.Event) -> None:
+        window = self.overlay_window
+        if window is None or not window.winfo_exists():
+            return
+        self.overlay_resize_origin = (
+            event.x_root,
+            event.y_root,
+            window.winfo_width(),
+            window.winfo_height(),
+        )
+
+    def _resize_overlay(self, event: tk.Event) -> None:
+        window = self.overlay_window
+        if (
+            window is None
+            or not window.winfo_exists()
+            or self.overlay_resize_origin is None
+        ):
+            return
+        start_x, start_y, start_width, start_height = self.overlay_resize_origin
+        width = max(360, start_width + event.x_root - start_x)
+        height = max(340, start_height + event.y_root - start_y)
+        window.geometry(
+            f"{width}x{height}{window.winfo_x():+d}{window.winfo_y():+d}"
+        )
+
+    def _finish_overlay_resize(self, event: tk.Event) -> None:
+        self.overlay_resize_origin = None
+
+    def _resize_overlay_panel(self, event: tk.Event) -> None:
+        if (
+            self.overlay_border_canvas is None
+            or self.overlay_panel_window_id is None
+        ):
+            return
+        self.overlay_border_canvas.itemconfigure(
+            self.overlay_panel_window_id,
+            width=max(1, event.width - 8),
+            height=max(1, event.height - 8),
+        )
+        if self.overlay_status_label is not None:
+            self.overlay_status_label.configure(
+                wraplength=max(200, event.width - 24)
+            )
+        if self.overlay_rows_frame is not None:
+            for card_panel in self.overlay_rows_frame.winfo_children():
+                children = card_panel.content.winfo_children()
+                if len(children) < 2:
+                    continue
+                for label in children[1].winfo_children():
+                    if isinstance(label, tk.Label):
+                        label.configure(wraplength=max(180, event.width - 120))
+        self._draw_overlay_border()
+
+    def _draw_overlay_border(self) -> None:
+        canvas = self.overlay_border_canvas
+        if canvas is None or not canvas.winfo_exists():
+            return
+        canvas.delete("overlay-border")
+        width = canvas.winfo_width()
+        height = canvas.winfo_height()
+        if width < 10 or height < 10:
+            return
+        canvas.create_rectangle(
+            1,
+            1,
+            width - 2,
+            height - 2,
+            outline=STEAM_THEME["border"],
+            width=2,
+            tags="overlay-border",
+        )
+        if not self.overlay_is_thinking:
+            return
+
+        points = []
+        step_size = 8
+        for x in range(2, width - 2, step_size):
+            points.append((x, 2))
+        for y in range(2, height - 2, step_size):
+            points.append((width - 2, y))
+        for x in range(width - 2, 2, -step_size):
+            points.append((x, height - 2))
+        for y in range(height - 2, 2, -step_size):
+            points.append((2, y))
+        if len(points) < 2:
+            return
+
+        palette = (
+            "#ff334f",
+            "#ff8c38",
+            "#ffe14a",
+            "#5cff70",
+            "#36e8e8",
+            "#438bff",
+            "#b35cff",
+            "#ff4fd8",
+        )
+        segment_count = max(8, len(points) // 7)
+        start = (self.overlay_animation_step * 3) % len(points)
+        for offset in range(segment_count):
+            index = (start + offset) % len(points)
+            next_index = (index + 1) % len(points)
+            canvas.create_line(
+                *points[index],
+                *points[next_index],
+                fill=palette[(offset // 2 + self.overlay_animation_step // 2) % len(palette)],
+                width=3,
+                tags="overlay-border",
+            )
+
+    def _start_overlay_animation(self) -> None:
+        if self.overlay_border_canvas is None or self.overlay_animation_job is not None:
+            return
+        self.overlay_animation_step = 0
+        self.overlay_is_thinking = True
+        self._animate_overlay_border()
+
+    def _animate_overlay_border(self) -> None:
+        self.overlay_animation_job = None
+        if (
+            self.overlay_window is None
+            or not self.overlay_window.winfo_exists()
+            or self.overlay_hidden
+        ):
+            self._stop_overlay_animation()
+            return
+        self.overlay_animation_step += 1
+        self._draw_overlay_border()
+        self.overlay_animation_job = self.root.after(55, self._animate_overlay_border)
+
+    def _stop_overlay_animation(self) -> None:
+        self.overlay_is_thinking = False
+        if self.overlay_animation_job is not None:
+            self.root.after_cancel(self.overlay_animation_job)
+            self.overlay_animation_job = None
+        self._draw_overlay_border()
 
     def _schedule_overlay_position_save(self, event: tk.Event) -> None:
         if (
@@ -1407,9 +3385,21 @@ class GuiaConquistasApp:
         ):
             return
         x, y = window.winfo_x(), window.winfo_y()
-        if (x, y) == (self.config.overlay_x, self.config.overlay_y):
+        width, height = window.winfo_width(), window.winfo_height()
+        if (x, y, width, height) == (
+            self.config.overlay_x,
+            self.config.overlay_y,
+            self.config.overlay_width,
+            self.config.overlay_height,
+        ):
             return
-        updated_config = replace(self.config, overlay_x=x, overlay_y=y)
+        updated_config = replace(
+            self.config,
+            overlay_x=x,
+            overlay_y=y,
+            overlay_width=width,
+            overlay_height=height,
+        )
         try:
             salvar_config(updated_config)
         except OSError as error:
@@ -1425,6 +3415,8 @@ class GuiaConquistasApp:
     def close(self) -> None:
         if self.overlay_position_job is not None:
             self.root.after_cancel(self.overlay_position_job)
+        self._save_overlay_opacity()
+        self._stop_overlay_animation()
         if self.hotkey_handle is not None:
             keyboard.remove_hotkey(self.hotkey_handle)
         self.root.destroy()

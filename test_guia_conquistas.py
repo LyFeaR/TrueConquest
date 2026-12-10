@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -11,6 +12,73 @@ class ConfigTests(unittest.TestCase):
     def test_create_rejects_invalid_steam_id(self):
         with self.assertRaisesRegex(ValueError, "17 dígitos"):
             app.Config.create("steam-key", "123", "gemini-key", "", "f9")
+
+    def test_create_rejects_too_small_overlay_size(self):
+        with self.assertRaisesRegex(ValueError, "360 x 340"):
+            app.Config.create(
+                "steam-key",
+                "76561198000000000",
+                "gemini-key",
+                "",
+                "f9",
+                overlay_width=300,
+            )
+
+    def test_create_rejects_out_of_range_overlay_opacity(self):
+        with self.assertRaisesRegex(ValueError, "entre 40% e 100%"):
+            app.Config.create(
+                "steam-key",
+                "76561198000000000",
+                "gemini-key",
+                "",
+                "f9",
+                overlay_opacity=30,
+            )
+
+    def test_old_default_overlay_size_migrates_to_compact_design(self):
+        legacy_settings = {
+            "steam_api_key": "steam-key",
+            "steam_id": "76561198000000000",
+            "gemini_api_key": "gemini-key",
+            "gemini_model": "gemini-2.5-flash",
+            "atalho": "f9",
+            "overlay_width": 530,
+            "overlay_height": 520,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.dat"
+            path.write_bytes(
+                app.CONFIG_MAGIC + json.dumps(legacy_settings).encode("utf-8")
+            )
+            with (
+                patch.object(app, "_config_path", return_value=path),
+                patch.object(
+                    app,
+                    "_dpapi_transform",
+                    side_effect=lambda data, protect: data,
+                ),
+            ):
+                config = app.carregar_config()
+
+        self.assertEqual((config.overlay_width, config.overlay_height), (400, 460))
+        self.assertEqual(config.overlay_opacity, 90)
+
+
+class ProgressStylingTests(unittest.TestCase):
+    def test_progress_gradient_grows_stronger_as_completion_increases(self):
+        muted = "#2a475e"
+        strong = "#66c0f4"
+        early = app._progress_gradient_colors(20, muted, strong)
+        late = app._progress_gradient_colors(80, muted, strong)
+        complete = app._progress_gradient_colors(100, muted, strong)
+
+        def brightness(color):
+            return sum(int(color[index : index + 2], 16) for index in (1, 3, 5))
+
+        self.assertLess(brightness(early[0]), brightness(late[0]))
+        self.assertLess(brightness(early[1]), brightness(late[1]))
+        self.assertLess(brightness(late[0]), brightness(late[1]))
+        self.assertEqual(complete[1], strong)
 
 
 class SteamDataTests(unittest.TestCase):
@@ -124,6 +192,20 @@ class GeminiGuideTests(unittest.TestCase):
 
 
 class OverlayBehaviorTests(unittest.TestCase):
+    def test_ai_recommendations_are_ranked_by_their_order_in_response(self):
+        achievements = [
+            {"id": "A", "name": "First", "unlocked": False},
+            {"id": "B", "name": "Second", "unlocked": False},
+            {"id": "C", "name": "Already done", "unlocked": True},
+        ]
+
+        ranked = app._rank_ai_recommendations(
+            "1. **Second** — almost done\n2. First — next",
+            achievements,
+        )
+
+        self.assertEqual([item["id"] for item in ranked], ["B", "A"])
+
     def test_capture_hides_and_restores_visible_overlay(self):
         class FakeRoot:
             def update_idletasks(self):
@@ -162,6 +244,29 @@ class OverlayBehaviorTests(unittest.TestCase):
         self.assertEqual(screenshot, "screenshot")
         self.assertTrue(window.overlay_window.visible)
 
+    def test_opacity_control_updates_window_and_label(self):
+        class FakeWindow:
+            def __init__(self):
+                self.opacity = None
+
+            def winfo_exists(self):
+                return True
+
+            def attributes(self, name, value):
+                self.opacity = value
+
+        class FakeLabel:
+            def configure(self, **kwargs):
+                self.text = kwargs["text"]
+
+        window = app.GuiaConquistasApp.__new__(app.GuiaConquistasApp)
+        window.overlay_opacity_label = FakeLabel()
+        window.overlay_window = FakeWindow()
+        window._on_overlay_opacity_changed("75")
+
+        self.assertEqual(window.overlay_window.opacity, 0.75)
+        self.assertEqual(window.overlay_opacity_label.text, "75%")
+
 
 class AchievementRenderingTests(unittest.TestCase):
     def test_renders_achievements_before_icons_are_loaded(self):
@@ -170,6 +275,9 @@ class AchievementRenderingTests(unittest.TestCase):
                 self.value = value
 
         class FakeWidget:
+            def set(self, value):
+                self.value = value
+
             def configure(self, **kwargs):
                 pass
 
@@ -194,6 +302,7 @@ class AchievementRenderingTests(unittest.TestCase):
         window.game_art_label = FakeWidget()
         window.achievement_tree = FakeTree()
         window._clear_achievements = lambda: None
+        window._show_overlay_panel = lambda data: None
 
         window._render_game(
             {
@@ -213,6 +322,7 @@ class AchievementRenderingTests(unittest.TestCase):
             [row[1]["text"] for row in window.achievement_tree.rows],
             ["Primeira", "Segunda"],
         )
+        self.assertEqual(window.progress.value, 50.0)
 
 
 class InstalledLibraryTests(unittest.TestCase):
@@ -282,6 +392,9 @@ class EncryptedSettingsTests(unittest.TestCase):
             "f9",
             235,
             145,
+            620,
+            510,
+            73,
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.dat"
