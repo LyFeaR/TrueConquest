@@ -16,6 +16,39 @@ from typing import Any, Callable, Iterator
 import winreg
 import win32_overlay
 
+
+_OVERLAY_DEBUG_ENV = "TRUECONQUEST_OVERLAY_DEBUG"
+
+
+def _configure_overlay_debug_logging() -> Path | None:
+    """Ativa log de diagnostico apenas quando solicitado por variavel de ambiente."""
+    if os.environ.get(_OVERLAY_DEBUG_ENV) != "1":
+        return None
+
+    log_dir = Path(os.environ.get("LOCALAPPDATA", Path(__file__).resolve().parent))
+    if "LOCALAPPDATA" in os.environ:
+        log_dir /= "TrueConquest"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "overlay_debug.log"
+        root_logger = logging.getLogger()
+        for handler in root_logger.handlers:
+            if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename) == log_path:
+                return log_path
+        file_handler = logging.FileHandler(log_path, encoding="utf-8")
+        file_handler.setLevel(logging.INFO)
+        file_handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s"
+        ))
+        root_logger.addHandler(file_handler)
+        root_logger.setLevel(min(root_logger.level or logging.INFO, logging.INFO))
+        logging.getLogger("trueconquest.win32_overlay").setLevel(logging.INFO)
+        logging.getLogger(__name__).info("Overlay debug log: %s", log_path)
+        return log_path
+    except OSError:
+        logging.getLogger(__name__).exception("Nao foi possivel criar overlay_debug.log")
+        return None
+
 import keyboard
 import mss
 import requests
@@ -2841,24 +2874,96 @@ class GuiaConquistasApp:
                     self._load_selected_game(app_id)
 
         self.root.after(100, self._poll_events)
-        # Garante topmost apenas quando o foco muda, evitando chamadas repetidas a cada 100 ms.
-        foreground_hwnd = win32_overlay.get_foreground_window()
-        if (
-            self.overlay_hwnd is not None
-            and foreground_hwnd is not None
-            and foreground_hwnd != self._last_foreground_hwnd
-        ):
-            self._last_foreground_hwnd = foreground_hwnd
-            win32_overlay.ensure_topmost(self.overlay_hwnd)
+        self._log_overlay_diagnostic_transition()
 
-        # Detecção de tela cheia exclusiva (FSE) — registra apenas em mudança de estado.
-        fse = win32_overlay.is_exclusive_fullscreen()
-        if fse != getattr(self, "_last_fse_state", False):
-            self._last_fse_state = fse
-            if fse:
-                logging.info("Jogo entrou em tela cheia exclusiva (FSE).")
-            else:
-                logging.info("Jogo saiu da tela cheia exclusiva (FSE).")
+    def _log_overlay_diagnostic_transition(self) -> None:
+        """Registra snapshots somente-leitura apenas quando o estado muda."""
+        if not _is_windows():
+            return
+        try:
+            foreground_hwnd = win32_overlay.get_foreground_window()
+            foreground_info = (
+                win32_overlay.get_window_debug_info(foreground_hwnd)
+                if foreground_hwnd is not None
+                else None
+            )
+            overlay_hwnd = self.overlay_hwnd
+            overlay_info = (
+                win32_overlay.get_window_debug_info(overlay_hwnd)
+                if overlay_hwnd is not None
+                else None
+            )
+            notification_state = win32_overlay.get_notification_state()
+            monitor_rect = (
+                win32_overlay.get_monitor_rect_for_window(foreground_hwnd)
+                if foreground_hwnd is not None
+                else None
+            )
+            above = (
+                win32_overlay.is_window_above(foreground_hwnd, overlay_hwnd)
+                if foreground_hwnd is not None and overlay_hwnd is not None
+                else None
+            )
+            overlay_topmost = (
+                win32_overlay.has_topmost_style(overlay_hwnd)
+                if overlay_hwnd is not None
+                else None
+            )
+            overlay_valid = bool(overlay_info and overlay_info.get("valid"))
+            overlay_visible = bool(overlay_info and overlay_info.get("visible"))
+            signature = (
+                (foreground_info or {}).get("root_hwnd"),
+                (foreground_info or {}).get("pid"),
+                notification_state,
+                monitor_rect,
+                above,
+                overlay_topmost,
+                overlay_valid,
+                overlay_visible,
+            )
+            if signature == getattr(self, "_last_overlay_diagnostic_signature", None):
+                return
+            self._last_overlay_diagnostic_signature = signature
+
+            try:
+                tk_snapshot = {
+                    "state": self.overlay_window.state()
+                    if self.overlay_window is not None
+                    else None,
+                    "viewable": self.overlay_window.winfo_viewable()
+                    if self.overlay_window is not None
+                    else None,
+                    "geometry": self.overlay_window.geometry()
+                    if self.overlay_window is not None
+                    else None,
+                }
+            except Exception as error:
+                tk_snapshot = {"error": type(error).__name__}
+
+            timestamp = time.monotonic()
+            logging.getLogger("trueconquest.overlay_telemetry").info(
+                "overlay_transition monotonic=%.3f signature=%r foreground=%r "
+                "overlay=%r zorder_top10=%r tkinter=%r",
+                timestamp,
+                signature,
+                foreground_info,
+                overlay_info,
+                win32_overlay.get_zorder_snapshot(overlay_hwnd, limit=10)
+                if overlay_hwnd is not None
+                else None,
+                tk_snapshot,
+            )
+        except Exception as error:
+            failure_signature = ("telemetry_error", type(error).__name__)
+            if failure_signature != getattr(
+                self, "_last_overlay_diagnostic_failure", None
+            ):
+                self._last_overlay_diagnostic_failure = failure_signature
+                logging.getLogger("trueconquest.overlay_telemetry").warning(
+                    "Falha ao coletar telemetria do overlay monotonic=%.3f erro=%s",
+                    time.monotonic(),
+                    type(error).__name__,
+                )
 
     def _render_library(self) -> None:
         selected = self.selected_app_id
@@ -3943,6 +4048,7 @@ class GuiaConquistasApp:
 
 
 def main() -> None:
+    _configure_overlay_debug_logging()
     root = tk.Tk()
     GuiaConquistasApp(root)
     root.mainloop()
