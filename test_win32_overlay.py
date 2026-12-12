@@ -1,6 +1,4 @@
 import ctypes
-import os
-from ctypes import wintypes
 import unittest
 from unittest.mock import patch
 
@@ -198,17 +196,56 @@ class FakeShell32:
 
 def _patch_windll():
     fake = FakeWindll()
-    # Reset caches de DLL para nao contaminar testes entre si.
-    win32_overlay._user32 = None
-    win32_overlay._shell32 = None
-    win32_overlay._dwmapi = None
-    if not hasattr(ctypes, "windll"):
-        ctypes.windll = type("WindllNamespace", (), {})()
-    windll_patch = patch.object(ctypes, "windll", fake)
-    return windll_patch, fake
+    # Injeção explícita; não depende de ctypes.windll nem do estado dos caches.
+    backend_patch = patch.object(win32_overlay, "_backend_override", fake)
+    return backend_patch, fake
 
 
 class Win32OverlayTests(unittest.TestCase):
+    def setUp(self):
+        self._previous_backend_override = win32_overlay._backend_override
+        self._previous_dll_cache = (
+            win32_overlay._user32,
+            win32_overlay._shell32,
+            win32_overlay._dwmapi,
+        )
+        # Evita que um override deixado por outro consumidor interfira neste teste.
+        win32_overlay._backend_override = None
+
+    def tearDown(self):
+        win32_overlay._backend_override = self._previous_backend_override
+        (
+            win32_overlay._user32,
+            win32_overlay._shell32,
+            win32_overlay._dwmapi,
+        ) = self._previous_dll_cache
+
+    def test_injected_backend_wins_over_preexisting_dll_cache_on_windows(self):
+        windll_patch, fake = _patch_windll()
+        cached_user32 = object()
+        cached_shell32 = object()
+        cached_dwmapi = object()
+        win32_overlay._user32 = cached_user32
+        win32_overlay._shell32 = cached_shell32
+        win32_overlay._dwmapi = cached_dwmapi
+        fake.user32._get_foreground_result = 4242
+        fake.shell32._state_value = 1
+
+        with windll_patch, patch.object(win32_overlay, "_is_windows", return_value=True), patch(
+            "sys.platform", "win32"
+        ):
+            self.assertEqual(win32_overlay.get_foreground_window(), 4242)
+            self.assertEqual(win32_overlay.get_notification_state(), 1)
+            win32_overlay.ensure_topmost(9999)
+
+        self.assertEqual(fake.user32.GetForegroundWindow_calls, [True])
+        self.assertEqual(len(fake.shell32.SHQueryUserNotificationState_calls), 1)
+        self.assertEqual(len(fake.user32.SetWindowPos_calls), 1)
+        # Caches preexistem e não são usados nem sobrescritos pelo backend injetado.
+        self.assertIs(win32_overlay._user32, cached_user32)
+        self.assertIs(win32_overlay._shell32, cached_shell32)
+        self.assertIs(win32_overlay._dwmapi, cached_dwmapi)
+
     def test_get_overlay_hwnd_returns_none_on_non_windows(self):
         with patch.object(win32_overlay, "_is_windows", return_value=False):
             result = win32_overlay._get_overlay_hwnd(None)

@@ -67,6 +67,9 @@ def _is_windows() -> bool:
 _user32 = None
 _shell32 = None
 _dwmapi = None
+# Backend explicito de injecao (principalmente testes). Tem prioridade sobre
+# caches e carregamento nativo para nunca escapar para DLLs reais.
+_backend_override = None
 
 
 def _declare_function(function, argtypes, restype) -> None:
@@ -80,6 +83,8 @@ def _declare_function(function, argtypes, restype) -> None:
 
 def _load_user32():
     global _user32
+    if _backend_override is not None:
+        return _backend_override.user32
     windll = getattr(ctypes, "windll", None)
     test_user32 = getattr(windll, "user32", None) if windll is not None else None
     if getattr(_user32, "_is_test_backend", False) and _user32 is not test_user32:
@@ -165,6 +170,8 @@ def _load_user32():
 
 def _load_shell32():
     global _shell32
+    if _backend_override is not None:
+        return _backend_override.shell32
     windll = getattr(ctypes, "windll", None)
     test_shell32 = getattr(windll, "shell32", None) if windll is not None else None
     if getattr(_shell32, "_is_test_backend", False) and _shell32 is not test_shell32:
@@ -197,6 +204,8 @@ def _load_shell32():
 def _load_dwmapi():
     """Carrega dwmapi de forma lazy/segura (pode nao existir em Windows antigo)."""
     global _dwmapi
+    if _backend_override is not None:
+        return _backend_override.dwmapi
     if _dwmapi is None:
         if not _is_windows() or not hasattr(ctypes, "WinDLL"):
             return None

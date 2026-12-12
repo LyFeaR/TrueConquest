@@ -6,6 +6,7 @@ import os
 import queue
 import re
 import threading
+import time
 import tkinter as tk
 from ctypes import wintypes
 from dataclasses import dataclass, replace
