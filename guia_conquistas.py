@@ -1,4 +1,5 @@
 import ctypes
+import logging
 import json
 import math
 import os
@@ -13,6 +14,7 @@ from pathlib import Path
 from tkinter import messagebox, scrolledtext, ttk
 from typing import Any, Callable, Iterator
 import winreg
+import win32_overlay
 
 import keyboard
 import mss
@@ -1641,6 +1643,8 @@ class GuiaConquistasApp:
         self.guiding_app_id: int | None = None
         self.hotkey_handle: Any = None
         self.overlay_toggle_hotkey_handle: Any = None
+        self.overlay_hwnd: int | None = None
+        self._last_foreground_hwnd: int | None = None
         self.library_loaded = False
         self.library_photo_refs: dict[int, ImageTk.PhotoImage] = {}
         self.current_game_data: dict[str, Any] | None = None
@@ -2837,6 +2841,24 @@ class GuiaConquistasApp:
                     self._load_selected_game(app_id)
 
         self.root.after(100, self._poll_events)
+        # Garante topmost apenas quando o foco muda, evitando chamadas repetidas a cada 100 ms.
+        foreground_hwnd = win32_overlay.get_foreground_window()
+        if (
+            self.overlay_hwnd is not None
+            and foreground_hwnd is not None
+            and foreground_hwnd != self._last_foreground_hwnd
+        ):
+            self._last_foreground_hwnd = foreground_hwnd
+            win32_overlay.ensure_topmost(self.overlay_hwnd)
+
+        # Detecção de tela cheia exclusiva (FSE) — registra apenas em mudança de estado.
+        fse = win32_overlay.is_exclusive_fullscreen()
+        if fse != getattr(self, "_last_fse_state", False):
+            self._last_fse_state = fse
+            if fse:
+                logging.info("Jogo entrou em tela cheia exclusiva (FSE).")
+            else:
+                logging.info("Jogo saiu da tela cheia exclusiva (FSE).")
 
     def _render_library(self) -> None:
         selected = self.selected_app_id
@@ -3169,7 +3191,11 @@ class GuiaConquistasApp:
         finally:
             if overlay_was_visible and window.winfo_exists():
                 window.deiconify()
-                window.lift()
+                if self.overlay_hwnd is not None:
+                    win32_overlay.apply_overlay_styles(self.overlay_hwnd)
+                    win32_overlay.ensure_topmost(self.overlay_hwnd)
+                else:
+                    window.lift()
 
     def _create_overlay(self) -> None:
         window = self.overlay_window
@@ -3194,6 +3220,11 @@ class GuiaConquistasApp:
         window.protocol("WM_DELETE_WINDOW", self._hide_overlay)
         window.bind("<Configure>", self._schedule_overlay_position_save, add="+")
         window.bind("<Escape>", lambda _event: self._hide_overlay())
+        # Aplica estilos estendidos Win32 ao overlay (sem roubar foco, sem barra de tarefas).
+        overlay_hwnd = win32_overlay._get_overlay_hwnd(window)
+        if overlay_hwnd is not None:
+            self.overlay_hwnd = overlay_hwnd
+            win32_overlay.apply_overlay_styles(overlay_hwnd)
 
         border_canvas = tk.Canvas(
             window,
@@ -3515,7 +3546,11 @@ class GuiaConquistasApp:
         self.overlay_window.attributes("-topmost", True)
         if not self.overlay_hidden:
             self.overlay_window.deiconify()
-            self.overlay_window.lift()
+            if self.overlay_hwnd is not None:
+                win32_overlay.apply_overlay_styles(self.overlay_hwnd)
+                win32_overlay.ensure_topmost(self.overlay_hwnd)
+            else:
+                self.overlay_window.lift()
 
     def _render_overlay_rows(
         self,
@@ -3617,7 +3652,11 @@ class GuiaConquistasApp:
         if window.state() == "withdrawn":
             self.overlay_hidden = False
             window.deiconify()
-            window.lift()
+            if self.overlay_hwnd is not None:
+                win32_overlay.apply_overlay_styles(self.overlay_hwnd)
+                win32_overlay.ensure_topmost(self.overlay_hwnd)
+            else:
+                window.lift()
             return
         self._hide_overlay()
 
